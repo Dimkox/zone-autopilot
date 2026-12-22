@@ -3,6 +3,10 @@
 Только чтение: `POST /admin_api/v1/conversions/log`, заголовок `Api-Key`, по 500 строк, сортировка по `postback_datetime`.
 Колонки: `conversion_id, sub_id, status, click_datetime, postback_datetime, revenue`, параметр зоны и параметр кампании из `.env`.
 
+Каждый час ещё `POST /admin_api/v1/report/build`, один прошедший день на запрос: `metrics: ["clicks","lp_clicks","bots"]`, `grouping`: параметры зоны и кампании, `limit: 50000` → `{rows, total}`. `clicks` это визиты, `lp_clicks` нажатия на кнопку ленда. Если `total` больше числа строк, отчёт отбрасывается целиком. Отчёт необязателен: без него зоны судят по лидам.
+
+`lp_clicks` считается, только если кнопка ленда ведёт через `{offer}`, а не прямой ссылкой на бота.
+
 Ссылка кампании YouTarget:
 
     https://TRACKER/ALIAS?external_id={click_id}&sub_id_1={zone_id}&sub_id_2={campaign}&sub_id_3={creative}&cost={cpc}

@@ -37,3 +37,12 @@
 - [x] T022 `scripts/check-secrets.sh` (SC-005)
 - [ ] T023 Запуск `docker compose up` на сервере владельца: в среде разработки нет Docker
 - [ ] T024 `scripts/preflight.js` с настоящими ключами
+
+## Phase 8: 1.2.0
+- [x] T025 `tests/sql/07_signals.psql`, `tests/sql/08_scale.psql`
+- [x] T026 [US6] `db/migrations/010_signals.sql`: визиты и клики ленда (FR-020, FR-021), сверка расхода (FR-022)
+- [x] T027 [US7] там же: контроль темпа трат (FR-023)
+- [x] T028 [US8] там же: подъём ставки под потолком (FR-024)
+- [x] T029 там же: защита расчёта от вложенных циклов (FR-025)
+- [x] T030 `n8n/workflows/10`, `20`, `.env.example`, `scripts/preflight.js`, `diag.js`, `ctl.sh`
+- [ ] T031 Отчёт Keitaro и смена ставки на настоящей кампании
