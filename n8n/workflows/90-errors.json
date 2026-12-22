@@ -1,0 +1,81 @@
+{
+  "id": "zaErrors00000001",
+  "name": "90 Обработка ошибок",
+  "active": false,
+  "nodes": [
+    {
+      "name": "Ошибка воркфлоу",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "parameters": {},
+      "id": "zaErrors-0000",
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "name": "В очередь уведомлений",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.notify('alert', 'wf:' || $1 || ':' || to_char(now(),'YYYY-MM-DD HH24'), 'Сбой «' || $1 || '», узел «' || $2 || '»: ' || left($3, 500))",
+        "options": {
+          "queryReplacement": "={{ [$json.workflow.name, $json.execution?.lastNodeExecuted ?? 'запуск', $json.execution?.error?.message ?? $json.trigger?.error?.message ?? 'без описания'] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "zaErrors-0001",
+      "position": [
+        240,
+        300
+      ]
+    },
+    {
+      "name": "О воркфлоу",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "parameters": {
+        "content": "## Ошибки\nСюда попадает сбой любого воркфлоу. Одно сообщение на воркфлоу в час.",
+        "width": 520,
+        "height": 200
+      },
+      "id": "zaErrors-note",
+      "position": [
+        0,
+        40
+      ]
+    }
+  ],
+  "connections": {
+    "Ошибка воркфлоу": {
+      "main": [
+        [
+          {
+            "node": "В очередь уведомлений",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Moscow",
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": false,
+    "executionTimeout": 1500
+  },
+  "pinData": {}
+}

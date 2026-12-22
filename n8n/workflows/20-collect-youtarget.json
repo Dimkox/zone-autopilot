@@ -1,0 +1,471 @@
+{
+  "id": "zaCollectYt00001",
+  "name": "20 Сбор: YouTarget",
+  "active": false,
+  "nodes": [
+    {
+      "name": "Каждый час :10",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "10 * * * *"
+            }
+          ]
+        }
+      },
+      "id": "zaCollec-0000",
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "name": "Запустить сейчас",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "parameters": {},
+      "id": "zaCollec-manual",
+      "position": [
+        0,
+        480
+      ]
+    },
+    {
+      "name": "Настройки из .env",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.sync_config($1::jsonb) AS campaigns",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify({campaign_ids: $env.YOUTARGET_CAMPAIGN_IDS, mode: $env.OPTIMIZER_MODE, target_lead: $env.TARGET_LEAD, target_qual: $env.TARGET_QUAL, target_cac: $env.TARGET_CAC, max_cac: $env.MAX_CAC, base_cpm: $env.BASE_CPM, holdout_percent: $env.HOLDOUT_PERCENT})] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "zaCollec-0001",
+      "position": [
+        240,
+        300
+      ]
+    },
+    {
+      "name": "Кампании и дни",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT campaign_id, to_char(current_date - g, 'YYYY-MM-DD') AS day FROM opt.campaign_cfg, generate_series(0, CASE WHEN spend_loaded_at IS NULL THEN 29 ELSE 3 END) g WHERE network='youtarget' AND mode <> 'off' ORDER BY 1,2",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "executeOnce": true,
+      "id": "zaCollec-0002",
+      "position": [
+        480,
+        300
+      ]
+    },
+    {
+      "name": "Расход по зонам",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.YOUTARGET_API_URL }}/selective_coeffs",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000,
+          "pagination": {
+            "pagination": {
+              "paginationMode": "updateAParameterInEachRequest",
+              "parameters": {
+                "parameters": [
+                  {
+                    "type": "qs",
+                    "name": "page",
+                    "value": "={{ $pageCount + 1 }}"
+                  }
+                ]
+              },
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ $response.body.page_info.has_next !== true }}",
+              "limitPagesFetched": true,
+              "maxRequests": 500,
+              "requestInterval": 300
+            }
+          }
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "campaign_id",
+              "value": "={{ $json.campaign_id }}"
+            },
+            {
+              "name": "date_from",
+              "value": "={{ $json.day }}"
+            },
+            {
+              "name": "date_to",
+              "value": "={{ $json.day }}"
+            },
+            {
+              "name": "currency_num",
+              "value": "840"
+            },
+            {
+              "name": "per_page",
+              "value": "100"
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "zaYoutarget00001",
+          "name": "YouTarget API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "id": "zaCollec-0003",
+      "position": [
+        720,
+        300
+      ]
+    },
+    {
+      "name": "Записать расход",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.load_spend($1, $2::date, $3::jsonb) AS zones",
+        "options": {
+          "queryReplacement": "={{ [$('Кампании и дни').item.json.campaign_id, $('Кампании и дни').item.json.day, JSON.stringify($json)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "zaCollec-0004",
+      "position": [
+        960,
+        300
+      ]
+    },
+    {
+      "name": "Кампании",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT campaign_id FROM opt.campaign_cfg WHERE network='youtarget' AND mode <> 'off' ORDER BY 1",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "executeOnce": true,
+      "id": "zaCollec-0005",
+      "position": [
+        1200,
+        300
+      ]
+    },
+    {
+      "name": "Карточка кампании",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.YOUTARGET_API_URL }}/campaigns/{{ $json.campaign_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "zaYoutarget00001",
+          "name": "YouTarget API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "id": "zaCollec-0006",
+      "position": [
+        1440,
+        300
+      ]
+    },
+    {
+      "name": "Загрузка завершена",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.load_campaign($1, $2::jsonb), opt.mark_spend_loaded($1)",
+        "options": {
+          "queryReplacement": "={{ [$('Кампании').item.json.campaign_id, JSON.stringify($json)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "zaCollec-0007",
+      "position": [
+        1680,
+        300
+      ]
+    },
+    {
+      "name": "О воркфлоу",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "parameters": {
+        "content": "## Сбор расхода\nПоказы и расход по каждой зоне за сегодня и 3 прошлых дня (в первый раз за 30 дней), состояние зон в сети, ставка кампании.",
+        "width": 520,
+        "height": 200
+      },
+      "id": "zaCollec-note",
+      "position": [
+        0,
+        40
+      ]
+    },
+    {
+      "name": "Есть кампании",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ !!$json.campaign_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "zaCollec-if00",
+      "position": [
+        600,
+        480
+      ]
+    },
+    {
+      "name": "Есть кампания",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ !!$json.campaign_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "zaCollec-if01",
+      "position": [
+        1320,
+        480
+      ]
+    }
+  ],
+  "connections": {
+    "Каждый час :10": {
+      "main": [
+        [
+          {
+            "node": "Настройки из .env",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Настройки из .env": {
+      "main": [
+        [
+          {
+            "node": "Кампании и дни",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Кампании и дни": {
+      "main": [
+        [
+          {
+            "node": "Есть кампании",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Расход по зонам": {
+      "main": [
+        [
+          {
+            "node": "Записать расход",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Записать расход": {
+      "main": [
+        [
+          {
+            "node": "Кампании",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Кампании": {
+      "main": [
+        [
+          {
+            "node": "Есть кампания",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Карточка кампании": {
+      "main": [
+        [
+          {
+            "node": "Загрузка завершена",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть кампании": {
+      "main": [
+        [
+          {
+            "node": "Расход по зонам",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть кампания": {
+      "main": [
+        [
+          {
+            "node": "Карточка кампании",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Запустить сейчас": {
+      "main": [
+        [
+          {
+            "node": "Настройки из .env",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Moscow",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": false,
+    "executionTimeout": 1500,
+    "errorWorkflow": "zaErrors00000001"
+  },
+  "pinData": {}
+}

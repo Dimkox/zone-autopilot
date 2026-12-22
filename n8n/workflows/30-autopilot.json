@@ -1,0 +1,111 @@
+{
+  "id": "zaAutopilot00001",
+  "name": "30 Автопилот: решения",
+  "active": false,
+  "nodes": [
+    {
+      "name": "Каждый час 07:20-23:20",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "20 7-23 * * *"
+            }
+          ]
+        }
+      },
+      "id": "zaAutopi-0000",
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "name": "Запустить сейчас",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "parameters": {},
+      "id": "zaAutopi-manual",
+      "position": [
+        0,
+        480
+      ]
+    },
+    {
+      "name": "Суточный расчёт",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM opt.run_all()",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "zaAutopi-0001",
+      "position": [
+        240,
+        300
+      ]
+    },
+    {
+      "name": "О воркфлоу",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "parameters": {
+        "content": "## Решения\nВся логика в функции `opt.run_all()`. Расчёт идёт один раз в сутки на кампанию. Если данные ещё не готовы или им нельзя верить, следующая попытка через час.",
+        "width": 520,
+        "height": 200
+      },
+      "id": "zaAutopi-note",
+      "position": [
+        0,
+        40
+      ]
+    }
+  ],
+  "connections": {
+    "Каждый час 07:20-23:20": {
+      "main": [
+        [
+          {
+            "node": "Суточный расчёт",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Запустить сейчас": {
+      "main": [
+        [
+          {
+            "node": "Суточный расчёт",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Moscow",
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": false,
+    "executionTimeout": 1500,
+    "errorWorkflow": "zaErrors00000001"
+  },
+  "pinData": {}
+}

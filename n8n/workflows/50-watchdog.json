@@ -1,0 +1,338 @@
+{
+  "id": "zaWatchdog000001",
+  "name": "50 Самоконтроль и уведомления",
+  "active": false,
+  "nodes": [
+    {
+      "name": "Каждые 5 минут",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "*/5 * * * *"
+            }
+          ]
+        }
+      },
+      "id": "zaWatchd-0000",
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "name": "Запустить сейчас",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "parameters": {},
+      "id": "zaWatchd-manual",
+      "position": [
+        0,
+        480
+      ]
+    },
+    {
+      "name": "Самоконтроль",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.watchdog()",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "zaWatchd-0001",
+      "position": [
+        240,
+        300
+      ]
+    },
+    {
+      "name": "Неотправленные",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT id, CASE level WHEN 'alert' THEN '🔴 ' WHEN 'warn' THEN '🟡 ' ELSE '' END || left(body,3900) AS text FROM opt.outbox WHERE sent_at IS NULL ORDER BY id LIMIT 20",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "executeOnce": true,
+      "id": "zaWatchd-0002",
+      "position": [
+        480,
+        300
+      ]
+    },
+    {
+      "name": "Есть что отправить",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ !!$json.id && !!$env.TELEGRAM_BOT_TOKEN && !!$env.TELEGRAM_CHAT_ID }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "zaWatchd-0003",
+      "position": [
+        720,
+        300
+      ]
+    },
+    {
+      "name": "Служебный чат",
+      "type": "n8n-nodes-base.telegram",
+      "typeVersion": 1.2,
+      "parameters": {
+        "resource": "message",
+        "operation": "sendMessage",
+        "chatId": "={{ $env.TELEGRAM_CHAT_ID }}",
+        "text": "={{ $json.text.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;') }}",
+        "additionalFields": {
+          "appendAttribution": false,
+          "parse_mode": "HTML"
+        }
+      },
+      "credentials": {
+        "telegramApi": {
+          "id": "zaTelegram000001",
+          "name": "Service bot"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "zaWatchd-0004",
+      "position": [
+        960,
+        300
+      ]
+    },
+    {
+      "name": "Отметить отправку",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "UPDATE opt.outbox SET sent_at=now() WHERE id=$1::bigint",
+        "options": {
+          "queryReplacement": "={{ [$('Есть что отправить').item.json.id] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "zaWatchd-0005",
+      "position": [
+        1200,
+        300
+      ]
+    },
+    {
+      "name": "Есть внешний пульс",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ !!$env.HEARTBEAT_URL }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "zaWatchd-0006",
+      "position": [
+        1440,
+        300
+      ]
+    },
+    {
+      "name": "Пульс",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.HEARTBEAT_URL }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "onError": "continueRegularOutput",
+      "executeOnce": true,
+      "id": "zaWatchd-0007",
+      "position": [
+        1680,
+        300
+      ]
+    },
+    {
+      "name": "О воркфлоу",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "parameters": {
+        "content": "## Самоконтроль\nИщет тихие поломки, отправляет накопленные сообщения и шлёт внешний пульс. Если молчит и пульс, значит упал сам сервер.",
+        "width": 520,
+        "height": 200
+      },
+      "id": "zaWatchd-note",
+      "position": [
+        0,
+        40
+      ]
+    }
+  ],
+  "connections": {
+    "Каждые 5 минут": {
+      "main": [
+        [
+          {
+            "node": "Самоконтроль",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Самоконтроль": {
+      "main": [
+        [
+          {
+            "node": "Есть внешний пульс",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Неотправленные",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Неотправленные": {
+      "main": [
+        [
+          {
+            "node": "Есть что отправить",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть что отправить": {
+      "main": [
+        [
+          {
+            "node": "Служебный чат",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Служебный чат": {
+      "main": [
+        [
+          {
+            "node": "Отметить отправку",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть внешний пульс": {
+      "main": [
+        [
+          {
+            "node": "Пульс",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Запустить сейчас": {
+      "main": [
+        [
+          {
+            "node": "Самоконтроль",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Moscow",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": false,
+    "executionTimeout": 1500,
+    "errorWorkflow": "zaErrors00000001"
+  },
+  "pinData": {}
+}

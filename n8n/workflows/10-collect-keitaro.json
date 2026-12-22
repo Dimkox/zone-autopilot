@@ -1,0 +1,248 @@
+{
+  "id": "zaCollectKt00001",
+  "name": "10 Сбор: Keitaro",
+  "active": false,
+  "nodes": [
+    {
+      "name": "Каждый час :05",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "5 * * * *"
+            }
+          ]
+        }
+      },
+      "id": "zaCollec-0000",
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "name": "Запустить сейчас",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "parameters": {},
+      "id": "zaCollec-manual",
+      "position": [
+        0,
+        480
+      ]
+    },
+    {
+      "name": "Настройки из .env",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.sync_config($1::jsonb) AS campaigns",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify({campaign_ids: $env.YOUTARGET_CAMPAIGN_IDS, mode: $env.OPTIMIZER_MODE, target_lead: $env.TARGET_LEAD, target_qual: $env.TARGET_QUAL, target_cac: $env.TARGET_CAC, max_cac: $env.MAX_CAC, base_cpm: $env.BASE_CPM, holdout_percent: $env.HOLDOUT_PERCENT})] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "zaCollec-0001",
+      "position": [
+        240,
+        300
+      ]
+    },
+    {
+      "name": "Журнал конверсий",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.KEITARO_URL.replace(/\\/+$/, '') }}/admin_api/v1/conversions/log",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000,
+          "pagination": {
+            "pagination": {
+              "paginationMode": "updateAParameterInEachRequest",
+              "parameters": {
+                "parameters": [
+                  {
+                    "type": "body",
+                    "name": "offset",
+                    "value": "={{ $pageCount * 500 }}"
+                  }
+                ]
+              },
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ ($response.body.rows ?? $response.body).length < 500 }}",
+              "limitPagesFetched": true,
+              "maxRequests": 200,
+              "requestInterval": 200
+            }
+          }
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ range: { from: $now.setZone('Europe/Moscow').minus({days: 30}).toFormat('yyyy-MM-dd'), to: $now.setZone('Europe/Moscow').toFormat('yyyy-MM-dd'), timezone: 'Europe/Moscow' }, columns: [...new Set(['conversion_id','sub_id','status','click_datetime','postback_datetime','revenue', $env.KEITARO_ZONE_PARAM || 'sub_id_1', $env.KEITARO_CAMPAIGN_PARAM || 'sub_id_2'])], sort: [{ name: 'postback_datetime', order: 'ASC' }], limit: 500, offset: 0 }) }}"
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "zaKeitaro0000001",
+          "name": "Keitaro Admin API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "id": "zaCollec-0002",
+      "position": [
+        480,
+        300
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "name": "Записать события",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.ingest_batch($1::jsonb, $2, $3) AS result",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.rows ?? ($json.sub_id === undefined ? [] : [$json])), $env.KEITARO_ZONE_PARAM || 'sub_id_1', $env.KEITARO_CAMPAIGN_PARAM || 'sub_id_2'] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "zaCollec-0003",
+      "position": [
+        720,
+        300
+      ]
+    },
+    {
+      "name": "Загрузка завершена",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.mark_events_loaded()",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "executeOnce": true,
+      "id": "zaCollec-0004",
+      "position": [
+        960,
+        300
+      ]
+    },
+    {
+      "name": "О воркфлоу",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "parameters": {
+        "content": "## Сбор событий\nСтарты диалогов, квалификации, откаты и продажи из журнала конверсий Keitaro. Каждый час перечитываются 30 дней: дубли отбрасывает база, поздние выгрузки не теряются.\nПри ошибке отметка о загрузке не ставится, и решения не принимаются.",
+        "width": 520,
+        "height": 200
+      },
+      "id": "zaCollec-note",
+      "position": [
+        0,
+        40
+      ]
+    }
+  ],
+  "connections": {
+    "Каждый час :05": {
+      "main": [
+        [
+          {
+            "node": "Настройки из .env",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Настройки из .env": {
+      "main": [
+        [
+          {
+            "node": "Журнал конверсий",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Журнал конверсий": {
+      "main": [
+        [
+          {
+            "node": "Записать события",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Записать события": {
+      "main": [
+        [
+          {
+            "node": "Загрузка завершена",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Запустить сейчас": {
+      "main": [
+        [
+          {
+            "node": "Настройки из .env",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Moscow",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": false,
+    "executionTimeout": 1500,
+    "errorWorkflow": "zaErrors00000001"
+  },
+  "pinData": {}
+}
