@@ -16,7 +16,7 @@ SQL
   runs) q -q -c "SELECT r.id AS расчёт, r.campaign_id AS кампания, r.started_at::timestamp(0) AS когда, r.healthy AS данные_ок, count(d.id) AS решений, count(d.id) FILTER (WHERE d.status='applied') AS применено FROM opt.run r LEFT JOIN opt.decision d ON d.run_id=r.id GROUP BY r.id ORDER BY r.id DESC LIMIT 15";;
   zones) echo "SELECT zone_id, state, weight, locked, round(spend::numeric,2) spend, msgs leads, quals, sales, kill_rule FROM opt.v_zone WHERE campaign_id=:'c' ORDER BY spend DESC LIMIT 50;" | q -q -v c="${2:?кампания}";;
   holdout) q -q -c "SELECT * FROM opt.v_holdout ORDER BY 1,2";;
-  rollback) echo "SELECT opt.rollback_run(:'r'::bigint) AS откатываю;" | q -q -v r="${2:?номер расчёта, см. runs}";;
+  rollback) printf '%s\n' "SELECT opt.rollback_run(:'r'::bigint) AS откатываю;" "SELECT * FROM opt.rollback_status(:'r'::bigint);" | q -q -v r="${2:?номер расчёта, см. runs}";;
   resume) echo "SELECT opt.request_resume(:'c');" | q -qAt -v c="${2:?кампания}"; echo "возобновлю в ближайшие 10 минут";;
   unlock) echo "UPDATE opt.zone_state SET locked=false, lock_reason=NULL WHERE campaign_id=:'c' AND zone_id=:'z' RETURNING zone_id;" | q -q -v c="${2:?кампания}" -v z="${3:?зона}";;
   *) echo "status | runs | zones КАМПАНИЯ | holdout | off | shadow | auto | env | rollback РАСЧЁТ | resume КАМПАНИЯ | unlock КАМПАНИЯ ЗОНА";;

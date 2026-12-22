@@ -1,0 +1,94 @@
+-- Регрессия по issues #1, #2, #4-#9
+CREATE FUNCTION t.dec(c text, z text, a text, w float8 DEFAULT NULL, st text DEFAULT 'queued', r text DEFAULT 'cost', o float8 DEFAULT 1) RETURNS bigint LANGUAGE sql AS $$
+  INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,old_weight,new_weight,status,claimed_at,attempts)
+  VALUES (c,CASE WHEN a IN ('pause','resume') THEN 'campaign' ELSE 'zone' END,z,a,r,o,w,st,CASE st WHEN 'sending' THEN now() END,CASE st WHEN 'sending' THEN 1 ELSE 0 END) RETURNING id $$;
+CREATE FUNCTION t.claim(c text) RETURNS text LANGUAGE sql AS $$ SELECT coalesce(string_agg(coalesce(body->>'zone_id',body->>'status')||':'||coalesce(body->>'coeff',body->>'enabled',''),',' ORDER BY decision_id,seq),'') FROM opt.claim_calls() WHERE body->>'campaign_id'=c OR body->'ids'=jsonb_build_array(c::bigint) $$;
+CREATE FUNCTION t.st(i bigint) RETURNS text LANGUAGE sql AS $$ SELECT status FROM opt.decision WHERE id=i $$;
+CREATE FUNCTION t.ok(i bigint, z text, en boolean, co float8) RETURNS text LANGUAGE sql AS $$ SELECT opt.finish_decision(i,ARRAY[204],jsonb_build_object('items',jsonb_build_array(jsonb_build_object('zone_id',z,'enabled',en,'coeff',co)))) $$;
+CREATE FUNCTION t.age() RETURNS void LANGUAGE sql AS $$ UPDATE opt.decision SET claimed_at=claimed_at-interval '20 minutes' WHERE claimed_at IS NOT NULL $$;
+
+-- #1
+SELECT t.camp('11'); UPDATE opt.campaign_cfg SET paused_at=now(), paused_rule='cac_ceiling' WHERE campaign_id='11';
+SELECT t.dec('11','11','resume',NULL,'sending','manual') AS d \gset
+SELECT t.eq('#1 false: на повтор', opt.finish_decision(:d,ARRAY[204],'{"is_running":false}'), 'retry: кампания не запустилась'), t.eq('#1 статус', t.st(:d), 'queued');
+SELECT t.eq('#1 пауза сохранена', (SELECT paused_at IS NOT NULL AND paused_rule='cac_ceiling' FROM opt.campaign_cfg WHERE campaign_id='11'), true);
+UPDATE opt.decision SET status='sending' WHERE id=:d; SELECT t.eq('#1 null', left(opt.finish_decision(:d,ARRAY[204],'{"is_running":null}'),5), 'retry');
+UPDATE opt.decision SET status='sending' WHERE id=:d; SELECT t.eq('#1 признака нет', left(opt.finish_decision(:d,ARRAY[204],'{}'),5), 'retry');
+UPDATE opt.decision SET status='sending', rule='late_sale' WHERE id=:d; SELECT t.eq('#1 автоматический resume тоже ждёт', left(opt.finish_decision(:d,ARRAY[204],NULL),5), 'retry');
+UPDATE opt.decision SET status='sending' WHERE id=:d; SELECT t.eq('#1 true: применено', opt.finish_decision(:d,ARRAY[204],'{"is_running":true}'), 'applied'); SELECT t.eq('#1 пауза снята', (SELECT paused_at IS NULL AND paused_rule IS NULL FROM opt.campaign_cfg WHERE campaign_id='11'), true);
+
+SELECT t.dec('11','11','resume',NULL,'queued','manual') AS d \gset
+UPDATE opt.decision SET attempts=9, created_at=now()-interval '23 hours' WHERE id=:d; SELECT t.eq('#1 повторяется до успеха', t.claim('11'), 'start:'); UPDATE opt.decision SET status='queued', claimed_at=NULL, created_at=now()-interval '25 hours' WHERE id=:d;
+SELECT t.eq('#1 но не дольше суток', t.claim('11')||t.st(:d), 'expired'); SELECT t.eq('#1 и человек об этом узнаёт', (SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'resume:11:%'), 1::bigint);
+
+-- #2
+SELECT t.camp('12'); UPDATE opt.campaign_cfg SET canary_filter=false, canary_coeff=false WHERE campaign_id='12';
+SELECT t.dec('12','1:r','retest',.3) AS r, t.dec('12','1:k','kill') AS k, t.dec('12','1:w','weight',.5) AS w, t.dec('12','1:k2','kill') AS k2 \gset
+SELECT t.eq('#2 retest первым: обе пробы выданы, вторая kill ждёт', t.claim('12'), '1:k:false,1:w:0.5'), t.eq('#2 параллельной пробы нет', t.claim('12'), '');
+SELECT t.ok(:w,'1:w',true,.5); SELECT t.eq('#2 проба фильтра в пути: ни kill, ни retest', t.claim('12'), '');
+SELECT t.ok(:k,'1:k',false,1); SELECT t.eq('#2 после обеих проб retest двумя запросами', t.claim('12'), '1:r:0.3,1:r:true,1:k2:false');
+SELECT t.camp('13'); UPDATE opt.campaign_cfg SET canary_filter=false, canary_coeff=false, breaker_until=now()-interval '1 min' WHERE campaign_id='13'; SELECT t.dec('13','1:r','retest',.3), t.dec('13','1:k','kill');
+SELECT t.eq('#2 после предохранителя', t.claim('13'), '1:k:false');
+
+-- #4
+SELECT opt.sync_config('{"campaign_ids":"21,22","mode":"auto"}'), opt.set_override('auto'); UPDATE opt.campaign_cfg SET canary_filter=true, canary_coeff=true, coeff_scale=100, net_editable=true WHERE campaign_id IN ('21','22');
+SELECT t.dec('22','2:remove','kill') AS q, t.dec('22','2:fly','kill',NULL,'sending') AS s, t.dec('21','2:stay','kill') AS k \gset
+SELECT opt.sync_config('{"campaign_ids":"21","mode":"auto"}');
+SELECT t.eq('#4 очередь отменена', t.st(:q), 'expired'), t.eq('#4 отправка в пути не названа применённой', t.st(:s), 'sending'), t.eq('#4 не выдаётся', t.claim('22'), ''), t.eq('#4 оставшаяся работает', t.st(:k), 'sending');
+SELECT opt.set_override('auto'); SELECT t.eq('#4 рубильник не воскрешает', (SELECT opt.eff_mode(c) FROM opt.campaign_cfg c WHERE campaign_id='22'), 'off'), t.eq('#4 расчёта нет', (SELECT count(*) FROM opt.run_all() WHERE campaign_id='22'), 0::bigint);
+SELECT t.age(); SELECT t.eq('#4 зависшая отправка не повторяется', t.claim('22')||t.st(:s), 'expired');
+SELECT t.eq('#4 приоритет override у оставшейся', (SELECT opt.eff_mode(c) FROM opt.campaign_cfg c WHERE campaign_id='21'), 'auto');
+SELECT opt.sync_config('{"campaign_ids":"21,22","mode":"shadow"}'); SELECT t.eq('#4 возвращена', (SELECT managed||':'||opt.eff_mode(c) FROM opt.campaign_cfg c WHERE campaign_id='22'), 'true:auto');
+SELECT opt.set_override('off'); SELECT opt.sync_config('{"campaign_ids":"21,22,23","mode":"auto"}'); SELECT t.eq('новая кампания подчиняется make off', (SELECT opt.eff_mode(c) FROM opt.campaign_cfg c WHERE campaign_id='23'), 'off');
+SELECT opt.set_override('env'); SELECT t.eq('и отпускается вместе со всеми', (SELECT opt.eff_mode(c) FROM opt.campaign_cfg c WHERE campaign_id='23'), 'auto'); SELECT opt.set_override('off') ; UPDATE opt.campaign_cfg SET override_mode=NULL WHERE campaign_id NOT IN ('21','22','23');
+
+-- #5
+SELECT t.camp('31'); UPDATE opt.campaign_cfg SET coeff_scale=100 WHERE campaign_id='31'; INSERT INTO opt.zone_state(campaign_id,zone_id,weight,since) VALUES('31','3:manual',1,now()-interval '1 hour');
+INSERT INTO opt.zone_net(campaign_id,zone_id,enabled,coeff_raw,bid_mode) VALUES('31','3:manual',true,75,'percent'); SELECT t.dec('31','3:manual','kill') AS m, t.dec('31','3:free','kill') AS f \gset
+SELECT t.eq('#5 закреплена', (SELECT array_agg(x) FROM opt.lock_manual('31') x), ARRAY['3:manual']), t.eq('#5 уходит только свободная зона', t.claim('31'), '3:free:false'); SELECT t.eq('#5 причина видна', (SELECT status||': '||(api_response->>'why') FROM opt.decision WHERE id=:m), 'expired: зона закреплена: manual');
+SELECT t.ok(:f,'3:free',false,100); SELECT t.dec('31','3:manual','weight',.5,'sending') AS m \gset
+SELECT t.age(); SELECT t.eq('#5 после таймаута тоже нет', t.claim('31')||t.st(:m), 'expired'), t.eq('#5 ручной вес цел', (SELECT weight||lock_reason FROM opt.zone_state WHERE zone_id='3:manual'), '0.75manual');
+
+-- #6
+SELECT t.camp('71'); UPDATE opt.campaign_cfg SET quality_through=current_date-2 WHERE campaign_id='71'; SELECT t.zone('71','7:cohort',7,1000,100,0,0), t.zone('71','7:cohort',1,1,3,3,3);
+SELECT t.eq('#6 тест видит только зрелые', (SELECT quals_closed||'/'||sales_matured||' отчёт '||quals||'/'||sales FROM opt.v_zone WHERE campaign_id='71'), '0/0 отчёт 3/3'), t.eq('#6 остановка', (SELECT sale_status||sales||sales_matured FROM opt.v_campaign_status WHERE campaign_id='71'), 'stop30');
+INSERT INTO opt.event(subid,type,ext_id,happened_at) SELECT '71/7:cohort/7/'||g,'sale','late',now() FROM generate_series(1,3) g; SELECT t.eq('#6 поздняя продажа от зрелого клика считается', (SELECT sale_status||sales_matured FROM opt.v_campaign_status WHERE campaign_id='71'), 'above_target3');
+SELECT t.camp('72'); UPDATE opt.campaign_cfg SET quality_through=current_date-3 WHERE campaign_id='72'; SELECT t.zone('72','1:a',d,10,1,1,1) FROM generate_series(1,8) d;
+SELECT t.eq('#6 границы дней совпадают с расходом', (SELECT quals_closed*10=spend_quality AND sales_matured*10=spend_matured AND quals_closed=6 AND sales_matured=3 FROM opt.v_zone WHERE campaign_id='72'), true);
+UPDATE opt.campaign_cfg SET quality_through=NULL WHERE campaign_id='72'; SELECT t.eq('#6 дни не разобраны', (SELECT quals_closed+v_zone.sales_matured||sale_status FROM opt.v_zone JOIN opt.v_campaign_status USING (campaign_id) WHERE campaign_id='72'), '0ok');
+SELECT t.camp('73'); SELECT t.zone('73','1:young',1,40,60,0,0), t.zone('73','1:old',9,30,40,0,0), t.zone('73','1:old',1,1,3,3,0); UPDATE opt.campaign_cfg SET quality_through=current_date-2, weight_min_imps=1e9::int WHERE campaign_id='73'; SELECT t.bg('73'); SELECT opt.decide('73');
+SELECT t.eq('#6 молодые квалификации не спасают зрелый расход', t.act('73','1:old'), 'kill:qual_cost'), t.eq('#6 неразобранный день не судим', t.act('73','1:young'), NULL::text);
+
+-- #7
+CREATE FUNCTION t.rb(c text, z text) RETURNS bigint LANGUAGE plpgsql AS $$ DECLARE r bigint; BEGIN
+  PERFORM t.camp(c); INSERT INTO opt.zone_state(campaign_id,zone_id,weight) VALUES (c,z,.5); INSERT INTO opt.run(campaign_id,healthy,health) VALUES (c,true,'{}') RETURNING id INTO r;
+  INSERT INTO opt.decision(run_id,campaign_id,unit_id,action,rule,old_weight,new_weight,status) VALUES (r,c,z,'weight','cost',1,.5,'applied'); RETURN r; END $$;
+SELECT t.rb('81','8:q') AS r \gset
+SELECT t.dec('81','8:q','weight',.3,'queued','cost',.5) AS n \gset
+SELECT t.eq('#7 откат принят', opt.rollback_run(:r), 1), t.eq('#7 новое решение вытеснено', t.st(:n), 'expired'), t.eq('#7 повтор не плодит', opt.rollback_run(:r), 0), t.eq('#7 выдан только откат 0.5→1', t.claim('81'), '8:q:1');
+SELECT t.eq('#7 пульт', (SELECT состояние FROM opt.rollback_status(:r)), 'отправляется'), t.eq('#7 зона', (SELECT lock_reason||weight FROM opt.zone_state WHERE campaign_id='81'), 'rollback0.5');
+SELECT t.ok((SELECT max(id) FROM opt.decision WHERE campaign_id='81'),'8:q',true,1); SELECT t.eq('#7 вес восстановлен', (SELECT weight FROM opt.zone_state WHERE campaign_id='81'), 1::float8), t.eq('#7 после выполнения повтор пуст', opt.rollback_run(:r), 0);
+SELECT t.rb('82','8:s') AS r \gset
+SELECT t.dec('82','8:s','weight',.3,'sending','cost',.5) AS n \gset
+SELECT t.eq('#7 отправка в пути: откат принят', opt.rollback_run(:r), 1); SELECT t.eq('#7 и ждёт', (SELECT состояние FROM opt.rollback_status(:r)), 'ждёт исхода уже идущей отправки'), t.eq('#7 противоречащих команд нет', t.claim('82'), ''), t.eq('#7 ожидание не плодится', opt.rollback_run(:r), 0);
+SELECT t.ok(:n,'8:s',true,.3); SELECT t.eq('#7 дождался и ушёл', t.claim('82'), '8:s:1'); SELECT t.eq('#7 старый вес верный', (SELECT status FROM opt.decision WHERE rollback_of IS NOT NULL AND campaign_id='82'), 'sending');
+SELECT t.rb('83','8:t') AS r \gset
+SELECT t.dec('83','8:t','weight',.3,'sending','cost',.5) AS n \gset
+SELECT opt.rollback_run(:r); SELECT t.age(); SELECT t.eq('#7 отправка потерялась: старое отменено, откат ушёл', t.claim('83')||' '||t.st(:n), '8:t:1 expired');
+SELECT t.rb('84','8:m') AS r \gset
+UPDATE opt.zone_state SET locked=true, lock_reason='manual', weight=.75 WHERE campaign_id='84'; SELECT t.eq('#7 ручную правку откат не трогает', opt.rollback_run(:r)||(SELECT lock_reason||weight FROM opt.zone_state WHERE campaign_id='84'), '0manual0.75'); SELECT t.eq('#7 и говорит об этом', (SELECT состояние FROM opt.rollback_status(:r)), 'пропущен: зону закрепил человек');
+
+-- #8
+SELECT t.camp('91'); INSERT INTO opt.zone_state(campaign_id,zone_id,weight) VALUES('91','9:i',1); SELECT t.dec('91','9:i','weight',.3,'sending') AS d \gset
+CREATE FUNCTION t.bad(i bigint, v jsonb) RETURNS text LANGUAGE plpgsql AS $$ DECLARE r text; BEGIN UPDATE opt.decision SET status='sending', attempts=1 WHERE id=i; UPDATE opt.campaign_cfg SET fail_streak=0 WHERE campaign_id='91'; r := opt.finish_decision(i,ARRAY[204],v); RETURN left(r,5)||(SELECT weight FROM opt.zone_state WHERE campaign_id='91'); END $$;
+SELECT t.eq('#8 '||v, t.bad(:d,v::jsonb), 'retry1') FROM unnest(ARRAY['{"items":{}}','{"items":null}','{"items":"x"}','{}','[]','null','{"items":[{"zone_id":"9:i"}]}','{"items":[{"zone_id":"9:i","enabled":true,"coeff":"abc"}]}','{"items":[{"zone_id":"9:i","enabled":true,"coeff":null}]}','{"items":[{"zone_id":"9:i","enabled":true,"coeff":1}]}']) v;
+SELECT t.eq('#8 ошибка видна предохранителю', (SELECT fail_streak FROM opt.campaign_cfg WHERE campaign_id='91'), 1), t.eq('#8 верный ответ принят', t.bad(:d,'{"items":[7,{"zone_id":"9:i","enabled":true,"coeff":0.3}]}'), 'appli0.3');
+UPDATE opt.campaign_cfg SET canary_coeff=false WHERE campaign_id='91'; SELECT t.eq('#8 пустой массив: прежнее правило', t.bad(:d,'{"items":[]}'), 'appli0.3'), t.eq('#8 но пробу он не подтверждает', (SELECT canary_coeff FROM opt.campaign_cfg WHERE campaign_id='91'), false);
+SELECT t.dec('91','9:k','kill',NULL,'sending') AS k \gset
+SELECT t.eq('#8 enabled не boolean', left(opt.finish_decision(:k,ARRAY[204],'{"items":[{"zone_id":"9:k","enabled":"да","coeff":1}]}'),5), 'retry');
+
+-- #9
+SELECT t.rb('92','9:e') AS r \gset
+SELECT t.bg('92'); SELECT opt.rollback_run(:r), t.dec('92','9:old','kill') AS o \gset
+SELECT opt.decide('92'), opt.decide('92'); SELECT t.eq('#9 откат пережил расчёты без дублей', (SELECT count(*)||max(status) FROM opt.decision WHERE campaign_id='92' AND rule='rollback'), '1queued'), t.eq('#9 обычное старое истекло', t.st(:o), 'expired');
+DELETE FROM opt.decision WHERE campaign_id='92' AND rule LIKE 'value_%'; SELECT t.eq('#9 откат уходит', t.claim('92'), '9:e:1');
