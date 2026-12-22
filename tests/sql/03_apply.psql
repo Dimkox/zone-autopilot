@@ -1,0 +1,48 @@
+SELECT t.camp('1'); UPDATE opt.campaign_cfg SET canary_filter=false, canary_coeff=false, coeff_scale=100 WHERE campaign_id='1';
+CREATE FUNCTION t.q(z text, a text, w float8 DEFAULT NULL) RETURNS bigint LANGUAGE sql AS $$ INSERT INTO opt.decision(campaign_id,unit_id,action,rule,old_weight,new_weight,p_value) VALUES('1',z,a,'test',1,w,.04) RETURNING id $$;
+CREATE TEMP TABLE c AS SELECT * FROM opt.claim_calls() WITH NO DATA;
+SELECT t.q('1:a','kill'), t.q('1:b','kill'), t.q('1:c','weight',0.5), t.q('1:d','weight',0.6), t.q('1:e','retest',0.3);
+INSERT INTO c SELECT * FROM opt.claim_calls();
+SELECT t.eq('canary: по одному решению каждого вида', (SELECT array_agg(body->>'zone_id' ORDER BY decision_id) FROM c), ARRAY['1:a','1:c']);
+SELECT t.eq('коэффициент в единицах сети', (SELECT body->'coeff' FROM c WHERE body->>'zone_id'='1:c'), '50'::jsonb), t.eq('блокировка', (SELECT body->'enabled' FROM c WHERE body->>'zone_id'='1:a'), 'false'::jsonb);
+SELECT t.eq('повторная выдача пуста', (SELECT count(*) FROM opt.claim_calls()), 0::bigint);
+SELECT t.eq('подтверждено', opt.finish_decision((SELECT decision_id FROM c WHERE body->>'zone_id'='1:a'), ARRAY[204], '{"items":[{"zone_id":"1:a","enabled":false,"coeff":100}]}'), 'applied');
+SELECT t.eq('состояние зоны', (SELECT state||':'||weight||':'||kill_rule FROM opt.zone_state WHERE zone_id='1:a'), 'killed:1:test'), t.eq('canary блокировки пройден', (SELECT canary_filter AND NOT canary_coeff FROM opt.campaign_cfg WHERE campaign_id='1'), true);
+SELECT t.eq('сеть не изменила значение', left(opt.finish_decision((SELECT decision_id FROM c WHERE body->>'zone_id'='1:c'), ARRAY[204], '{"items":[{"zone_id":"1:c","enabled":true,"coeff":100}]}'),5), 'retry');
+SELECT t.eq('состояние не тронуто', (SELECT count(*) FROM opt.zone_state WHERE zone_id='1:c'), 0::bigint);
+SELECT t.eq('повтор не раньше 5 минут', (SELECT count(*) FROM opt.claim_calls() WHERE body->>'zone_id'='1:c'), 0::bigint);
+UPDATE opt.decision SET status='queued', claimed_at=NULL WHERE status='sending'; DELETE FROM c; INSERT INTO c SELECT * FROM opt.claim_calls();
+SELECT opt.finish_decision(decision_id, ARRAY[200], jsonb_build_object('items',jsonb_build_array(jsonb_build_object('zone_id',body->>'zone_id','enabled',coalesce((body->>'enabled')::boolean,true),'coeff',coalesce(body->'coeff','100'))))) FROM c;
+UPDATE opt.decision SET claimed_at=NULL WHERE status='queued'; DELETE FROM c; INSERT INTO c SELECT * FROM opt.claim_calls();
+SELECT t.eq('после canary уходит остальное, retest двумя вызовами по порядку', (SELECT string_agg((body->>'zone_id')||seq, ',' ORDER BY decision_id, seq) FROM c WHERE body->>'zone_id'='1:e'), '1:e1,1:e2');
+SELECT opt.finish_decision((SELECT decision_id FROM c WHERE body->>'zone_id'='1:e' LIMIT 1), ARRAY[204,204], '{"items":[]}');
+SELECT t.eq('зоны нет в выдаче 30 дней: верим кодам', (SELECT state FROM opt.zone_state WHERE zone_id='1:e'), 'probation'), t.eq('статистика с чистого листа', (SELECT stats_from FROM opt.zone_state WHERE zone_id='1:e'), current_date);
+-- предохранитель
+DELETE FROM opt.decision; SELECT t.q('2:'||g,'kill') FROM generate_series(1,5) g; DELETE FROM c; INSERT INTO c SELECT * FROM opt.claim_calls();
+SELECT opt.finish_decision(decision_id, ARRAY[500], NULL) FROM (SELECT * FROM c ORDER BY decision_id LIMIT 3) x;
+SELECT t.eq('3 ошибки: стоп на 6 часов', (SELECT breaker_until > now()+interval '5 hours' AND NOT canary_filter FROM opt.campaign_cfg WHERE campaign_id='1'), true), t.eq('алерт ушёл', (SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'breaker:%'), 1::bigint);
+UPDATE opt.decision SET status='queued', claimed_at=NULL; SELECT t.eq('пока закрыт, ничего не уходит', (SELECT count(*) FROM opt.claim_calls()), 0::bigint);
+UPDATE opt.campaign_cfg SET breaker_until=now()-interval '1 min' WHERE campaign_id='1'; SELECT t.eq('потом одна пробная запись', (SELECT count(*) FROM opt.claim_calls()), 1::bigint);
+UPDATE opt.decision SET status='failed'; UPDATE opt.decision SET status='sending', claimed_at=now()-interval '20 min', attempts=1 WHERE id=(SELECT min(id) FROM opt.decision);
+SELECT t.eq('зависшее решение подхвачено', (SELECT count(*) FROM opt.claim_calls()), 1::bigint);
+SELECT t.eq('нет контрольного чтения = не применено', left(opt.finish_decision((SELECT id FROM opt.decision WHERE status='sending'), ARRAY[204], NULL),5), 'retry');
+UPDATE opt.decision SET status='queued', attempts=0, claimed_at=NULL; UPDATE opt.campaign_cfg SET net_editable=false, breaker_until=NULL WHERE campaign_id='1';
+SELECT t.eq('сеть запретила правки: молчим', (SELECT count(*) FROM opt.claim_calls()), 0::bigint);
+UPDATE opt.campaign_cfg SET net_editable=true WHERE campaign_id='1'; SELECT opt.set_override('off'); SELECT t.eq('рубильник', (SELECT count(*) FROM opt.claim_calls()), 0::bigint);
+SELECT opt.set_override('env'); SELECT t.eq('рубильник снят', (SELECT count(*)>0 FROM opt.claim_calls()), true);
+-- частично применённое решение не считается ручной правкой
+DELETE FROM opt.decision; DELETE FROM opt.zone_state; INSERT INTO opt.decision(campaign_id,unit_id,action,rule,status,attempts,claimed_at) VALUES('1','5:p','kill','x','failed',3,now()-interval '1 hour');
+INSERT INTO opt.zone_net VALUES ('1','5:p',false,100,'percent',now()); SELECT t.eq('наша недоделка не ручная правка', (SELECT count(*) FROM opt.lock_manual('1')), 0::bigint);
+-- сбор прочитал страницу до нашей записи, а сохранил после: это не ручная правка
+DELETE FROM opt.zone_net; DELETE FROM opt.zone_state; DELETE FROM opt.decision; INSERT INTO opt.decision(campaign_id,unit_id,action,rule,status,applied_at) VALUES('1','5:r','kill','x','applied',now()-interval '5 min');
+INSERT INTO opt.zone_state(campaign_id,zone_id,state,since) VALUES('1','5:r','killed',now()-interval '5 min'); INSERT INTO opt.zone_net VALUES ('1','5:r',true,100,'percent',now());
+SELECT t.eq('гонка сбора и применения', (SELECT count(*) FROM opt.lock_manual('1')), 0::bigint);
+UPDATE opt.decision SET applied_at=now()-interval '2 hours'; UPDATE opt.zone_state SET since=now()-interval '2 hours';
+SELECT t.eq('а через два часа это уже ручная правка', (SELECT array_agg(x) FROM opt.lock_manual('1') x), ARRAY['5:r']); DELETE FROM opt.zone_state; DELETE FROM opt.zone_net;
+SELECT t.q('5:n','kill') AS id \gset
+UPDATE opt.decision SET status='sending' WHERE id=:id; SELECT t.eq('обрыв связи без кода ответа', opt.finish_decision(:id, ARRAY[NULL]::int[], NULL), 'retry: HTTP нет ответа');
+-- откат расчёта
+DELETE FROM opt.decision; DELETE FROM opt.zone_net; INSERT INTO opt.run(campaign_id,healthy,health) VALUES('1',true,'{}');
+INSERT INTO opt.decision(run_id,campaign_id,unit_id,action,rule,old_weight,new_weight,status) SELECT max(id),'1',v.* FROM opt.run, (VALUES('6:a','kill','x',1,NULL,'applied'),('6:b','weight','x',1,0.5,'applied')) v(a,b,c,d,e,f) GROUP BY v.a,v.b,v.c,v.d,v.e,v.f;
+INSERT INTO opt.zone_state(campaign_id,zone_id,state,weight) VALUES('1','6:a','killed',1),('1','6:b','active',0.5); SELECT opt.rollback_run((SELECT max(id) FROM opt.run));
+SELECT t.eq('откат', (SELECT string_agg(unit_id||action||coalesce(new_weight::text,''), ',' ORDER BY unit_id) FROM opt.decision WHERE rule='rollback'), '6:arestore,6:bweight1'), t.eq('после отката зоны закреплены', (SELECT bool_and(locked) FROM opt.zone_state), true);

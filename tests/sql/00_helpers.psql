@@ -1,0 +1,28 @@
+CREATE SCHEMA t;
+CREATE TABLE t.res (name text, ok boolean, got text, want text);
+CREATE FUNCTION t.eq(n text, got anyelement, want anyelement) RETURNS void LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO t.res VALUES (n, got IS NOT DISTINCT FROM want, got::text, want::text);
+  IF got IS DISTINCT FROM want THEN RAISE WARNING 'FAIL %: получено [%], ожидалось [%]', n, got, want; END IF;
+END $$;
+-- кампания с готовыми и свежими данными
+CREATE FUNCTION t.camp(id text, m text DEFAULT 'auto') RETURNS void LANGUAGE sql AS $$
+  INSERT INTO opt.campaign_cfg(campaign_id,mode,initial_msg,initial_qual,quality_through,events_loaded_at,spend_loaded_at,net_editable,coeff_scale,canary_filter,canary_coeff,kill_floor,created_at)
+  VALUES (id,m,0.69,2.78,current_date-1,now(),now(),true,1,true,true,1e9,now()-interval '30 days')
+$$;
+-- зона: расход days дней назад, столько-то лидов, квалификаций, продаж
+CREATE FUNCTION t.zone(c text, z text, days int, spend float8, leads int DEFAULT 0, quals int DEFAULT 0, sales int DEFAULT 0) RETURNS void LANGUAGE plpgsql AS $$
+DECLARE p text := c||'/'||z||'/'||days||'/'; d timestamptz := current_date-days+interval '10 hours';
+BEGIN
+  INSERT INTO opt.zone_spend(campaign_id,zone_id,stat_date,impressions,spend) VALUES (c,z,current_date-days,round(spend/1.5*1000),spend)
+    ON CONFLICT (campaign_id,zone_id,stat_date) DO UPDATE SET spend=zone_spend.spend+excluded.spend, impressions=zone_spend.impressions+excluded.impressions;
+  INSERT INTO opt.click SELECT p||g,c,z,d FROM generate_series(1,greatest(leads,quals,sales)) g;
+  INSERT INTO opt.event(subid,type,happened_at,received_at) SELECT p||g,'message',d,d FROM generate_series(1,leads) g;
+  INSERT INTO opt.event(subid,type,happened_at,received_at) SELECT p||g,'qualified',d,d FROM generate_series(1,quals) g;
+  INSERT INTO opt.event(subid,type,ext_id,happened_at,received_at) SELECT p||g,'sale','s'||g,d,d FROM generate_series(1,sales) g;
+END $$;
+CREATE FUNCTION t.act(c text, z text) RETURNS text LANGUAGE sql AS $$
+  SELECT action||':'||rule FROM opt.decision WHERE campaign_id=c AND unit_id=z AND status IN ('queued','shadow','sending') ORDER BY id DESC LIMIT 1 $$;
+-- здоровый фон, чтобы проверка воронки не мешала
+CREATE FUNCTION t.bg(c text) RETURNS void LANGUAGE sql AS $$
+  SELECT t.zone(c,'999:bg',g,10,16,4,0) FROM generate_series(1,8) g; $$;

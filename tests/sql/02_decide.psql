@@ -1,0 +1,44 @@
+SELECT t.eq('пуассон 0|3', round(opt.poisson_cdf(0,3)::numeric,6), 0.049787), t.eq('пуассон 900|1000', round(opt.poisson_cdf(900,1000)::numeric,6), 0.000698), t.eq('пуассон 5|900', opt.poisson_cdf(5,900), 0::float8);
+SELECT t.camp('1'); SELECT t.bg('1');
+SELECT t.zone('1','1:a',10,2.9), t.zone('1','2:a',10,3.2), t.zone('1','3:a',10,10,15), t.zone('1','4:a',10,10,4,1), t.zone('1','5:a',10,20,29), t.zone('1','6:a',10,21.5,31),
+       t.zone('1','7:a',10,60,87,22), t.zone('1','8:a',10,30,20,5), t.zone('1','9:a',10,605,877,218), t.zone('1','10:a',10,2), t.zone('1','10:b',10,2), t.zone('1','10:c',10,3.05), t.zone('1','11:lock',10,50), t.zone('1','12:a',10,5,20,8,1);
+INSERT INTO opt.zone_state(campaign_id,zone_id,locked) VALUES('1','11:lock',true);
+SELECT opt.decide('1');
+SELECT t.eq('$2.9, 0 лидов: рано', t.act('1','1:a'), 'weight:value_message'), t.eq('$3.2, 0 лидов', t.act('1','2:a'), 'kill:msg_cost'), t.eq('$10, 15 лидов', t.act('1','3:a'), 'weight:value_message'),
+       t.eq('$10, 4 лида', t.act('1','4:a'), 'kill:msg_cost'), t.eq('$20, 0 квалов: рано', t.act('1','5:a'), 'weight:value_message'), t.eq('$21.5, 0 квалов', t.act('1','6:a'), 'kill:qual_cost'),
+       t.eq('дорогой лид: только ставка', t.act('1','8:a'), 'weight:value_message'), t.eq('$605, 0 продаж', t.act('1','9:a'), 'kill:sale_cost'),
+       t.eq('хвост источника', t.act('1','10:a'), 'kill:source_msg_cost'), t.eq('закреплённая зона', t.act('1','11:lock'), NULL::text), t.eq('отличная зона не дороже базовой ставки', t.act('1','12:a'), NULL::text);
+SELECT t.eq('коэффициент $30/20 лидов', (SELECT new_weight FROM opt.decision WHERE unit_id='8:a'), 0.51::float8);
+-- качество ждёт выгрузки
+SELECT t.camp('2'); SELECT t.bg('2'); SELECT t.zone('2','1:q',3,25,36); UPDATE opt.campaign_cfg SET quality_through=NULL WHERE campaign_id='2'; SELECT opt.decide('2');
+SELECT t.eq('нет выгрузки: зона жива', t.act('2','1:q'), 'weight:value_message');
+UPDATE opt.campaign_cfg SET quality_through=current_date-4 WHERE campaign_id='2'; SELECT opt.decide('2'); SELECT t.eq('день ещё не разобран', t.act('2','1:q'), 'weight:value_message');
+UPDATE opt.campaign_cfg SET quality_through=current_date-3 WHERE campaign_id='2'; SELECT opt.decide('2'); SELECT t.eq('разобран: пустые лиды отключаются', t.act('2','1:q'), 'kill:qual_cost');
+SELECT t.eq('старые решения погашены', (SELECT count(*) FROM opt.decision WHERE campaign_id='2' AND unit_id='1:q' AND status='queued'), 1::bigint);
+-- суточный лимит и крупные зоны
+SELECT t.camp('3'); SELECT t.bg('3'); UPDATE opt.campaign_cfg SET kill_floor=0 WHERE campaign_id='3';
+SELECT t.zone('3',g||':x',2,4) FROM generate_series(1,20) g; SELECT opt.decide('3');
+SELECT t.eq('лимит 15%: 5 из 20', (SELECT count(*) FROM opt.decision WHERE campaign_id='3' AND action='kill'), 5::bigint);
+SELECT t.camp('4'); SELECT t.bg('4'); UPDATE opt.campaign_cfg SET kill_floor=0 WHERE campaign_id='4';
+SELECT t.zone('4','1:big',2,60,20,5), t.zone('4','2:big',2,59,20,5), t.zone('4','3:mid',2,58,45,12); SELECT opt.decide('4');
+SELECT t.eq('крупная: одна в день', (SELECT array_agg(unit_id) FROM opt.decision WHERE campaign_id='4' AND action='kill'), ARRAY['1:big']);
+SELECT t.eq('крупная без строгого порога: только ставка', left(t.act('4','3:mid'),6), 'weight');
+-- хорошая зона плохого источника
+SELECT t.camp('5'); SELECT t.bg('5'); SELECT t.zone('5','7:good',5,5,9,3); SELECT t.zone('5','7:'||g,5,3) FROM generate_series(1,10) g; SELECT opt.decide('5');
+SELECT t.eq('хорошая зона источника жива', coalesce(left(t.act('5','7:good'),4),'-') <> 'kill', true), t.eq('слабые зоны источника отключены', (SELECT count(*) FROM opt.decision WHERE campaign_id='5' AND rule='source_msg_cost'), 10::bigint);
+-- поздняя продажа, повторный тест, ручная правка
+SELECT t.camp('6'); SELECT t.bg('6'); SELECT t.zone('6','1:k',10,30,44,11,1), t.zone('6','2:r',45,3.3), t.zone('6','3:r',45,30);
+INSERT INTO opt.zone_state(campaign_id,zone_id,state,since,kill_rule,kill_p,weight) VALUES ('6','1:k','killed',now()-interval '12 days','msg_cost',0.04,0.6),('6','2:r','killed',now()-interval '40 days','msg_cost',0.04,1),('6','3:r','killed',now()-interval '40 days','msg_cost',0.0001,1);
+SELECT opt.decide('6');
+SELECT t.eq('поздняя продажа возвращает', t.act('6','1:k'), 'restore:late_sale'), t.eq('неявный провал: вторая попытка', t.act('6','2:r'), 'retest:cooldown'), t.eq('явный провал: нет', t.act('6','3:r'), NULL::text);
+SELECT t.camp('7'); SELECT t.bg('7'); UPDATE opt.campaign_cfg SET coeff_scale=100 WHERE campaign_id='7';
+INSERT INTO opt.zone_net(campaign_id,zone_id,enabled,coeff_raw,bid_mode) VALUES ('7','1:off',false,100,'percent'),('7','2:hand',true,150,'percent'),('7','3:std',true,100,'percent'),('7','4:fix',true,100,'fixed');
+SELECT t.eq('ручные правки закреплены', (SELECT array_agg(z ORDER BY z) FROM opt.lock_manual('7') z), ARRAY['1:off','2:hand','4:fix']);
+SELECT t.eq('повторно не трогает', (SELECT count(*) FROM opt.lock_manual('7')), 0::bigint);
+-- контрольная группа
+SELECT t.camp('8'); SELECT t.bg('8'); UPDATE opt.campaign_cfg SET holdout_percent=30 WHERE campaign_id='8'; SELECT t.zone('8',g||':h',5,5) FROM generate_series(1,200) g; SELECT opt.decide('8');
+SELECT t.eq('контрольную группу не трогаем', (SELECT count(*) FROM opt.decision d WHERE campaign_id='8' AND opt.in_holdout(unit_id,30)), 0::bigint);
+SELECT t.eq('доля контрольной группы 20-40%', (SELECT avg(opt.in_holdout(g||':h',30)::int) BETWEEN .2 AND .4 FROM generate_series(1,200) g), true);
+SELECT t.camp('9','shadow'); SELECT t.bg('9'); SELECT t.zone('9','1:s',5,5); SELECT opt.decide('9'); SELECT t.eq('shadow только пишет', (SELECT DISTINCT status FROM opt.decision WHERE campaign_id='9'), 'shadow');
+SELECT t.eq('shadow не уходит в сеть', (SELECT count(*) FROM opt.claim_calls() x JOIN opt.decision d ON d.id=x.decision_id WHERE d.campaign_id='9'), 0::bigint);
+SET timezone='UTC'; DO $$ BEGIN PERFORM opt.decide('9'); PERFORM t.eq('чужой часовой пояс','принят'::text,'отказ'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('чужой часовой пояс','отказ'::text,'отказ'); END $$; SET timezone='Europe/Moscow';
