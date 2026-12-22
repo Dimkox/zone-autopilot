@@ -8,6 +8,8 @@
 | `GET /selective_coeffs?…&search_term=ЗОНА` | После каждой записи | Те же поля |
 | `PUT /selective_coeffs` | Ставка | `{campaign_id, zone_id, mode: "percent", coeff}` |
 | `PUT /selective_coeffs/filter` | Отключить, вернуть | `{campaign_id, zone_id, enabled}` |
+| `POST /stat/report/nested` | Каждый час, один день на запрос | `group_by: ["zone"]`, `metrics: ["bids","imps"]` → `items[].zone, bids`. Только чтение, необязателен |
+| `POST /campaigns/{id}/rec_cost` | Только `make diag` | `rec_cost, min_cost, available_views`. Только чтение |
 | `GET /campaigns/{id}` | Каждый час и после остановки | `cost, payment_model, optimization_type, is_running` |
 | `POST /campaigns/batch/status` | Остановка, возобновление | `{ids: [id], status: "stop" \| "start"}` |
 

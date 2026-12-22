@@ -41,6 +41,7 @@ const day = n => new Date(Date.now() + 3 * 3600e3 - n * 864e5).toISOString().sli
     eq('расход сходится', +sql('SELECT round(sum(spend),2) FROM opt.zone_spend'), +Object.values(spend).flatMap(o => Object.values(o)).reduce((a, b) => a + b, 0).toFixed(2));
     eq('первая загрузка за 30 дней', sql('SELECT min(stat_date)::text FROM opt.zone_spend'), day(8));
     eq('единица коэффициента', sql(`SELECT coeff_scale FROM opt.campaign_cfg WHERE campaign_id='101'`), '100');
+    eq('win-rate собран', sql(`SELECT count(*)||':'||round(100*max(win_rate)) FROM opt.zone_spend z, opt.v_win_rate WHERE z.bids>0`), Object.values(spend).reduce((n, o) => n + Object.keys(o).length, 0) + ':10');
     wf('zaAutopilot00001');
     eq('план на день', sql(`SELECT string_agg(unit_id||':'||action, ',' ORDER BY unit_id) FROM opt.decision WHERE status='queued' AND unit_id NOT LIKE '900%'`), '1:dead:kill,2:dead:kill,3:weak:weight');
     let st = await get(); eq('до применения в сеть ничего не ушло', st.writes.length, 0);
@@ -57,6 +58,8 @@ const day = n => new Date(Date.now() + 3 * 3600e3 - n * 864e5).toISOString().sli
     wf('zaCollectYt00001'); eq('свои правки не приняты за ручные', sql(`SELECT count(*) FROM opt.lock_manual('101')`), '0');
     wf('zaWatchdog000001'); st = await get(); eq('отчёт дошёл в чат один раз', st.sent.filter(t => /Кампания 101/.test(t) && /Решения: отключить 2/.test(t)).length, 1); eq('внешний пульс', st.beats >= 1, true);
     wf('zaWatchdog000001'); eq('без повторов', (await get()).sent.length, st.sent.length);
+    // отчёт с win-rate закрыт: сбор расхода всё равно засчитан, в чат уходит одно предупреждение
+    sql(`UPDATE opt.campaign_cfg SET spend_loaded_at=NULL`); await set({ noStat: true }); wf('zaCollectYt00001'); eq('без win-rate сбор завершён', sql(`SELECT (spend_loaded_at IS NOT NULL)||':'||(SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'bids:%') FROM opt.campaign_cfg WHERE campaign_id='101'`), 'true:1'); await set({ noStat: false }); wf('zaWatchdog000001');
     // Keitaro лежит
     const t0 = sql(`SELECT events_loaded_at FROM opt.campaign_cfg WHERE campaign_id='101'`); await set({ fail: { 'conversions/log': 99 } }); wf('zaCollectKt00001', true);
     eq('сбой сбора не выдан за успех', sql(`SELECT events_loaded_at FROM opt.campaign_cfg WHERE campaign_id='101'`), t0); await set({ fail: {} });
@@ -65,6 +68,9 @@ const day = n => new Date(Date.now() + 3 * 3600e3 - n * 864e5).toISOString().sli
     await set({ conversions: [{ ...conv[0], sub_id: 'arr.1', conversion_id: 'arr' }] }); wf('zaCollectKt00001'); eq('ответ массивом', sql(`SELECT count(*) FROM opt.click WHERE subid='arr.1'`), '1');
     // остановка кампании: $700 без продаж
     sql(`UPDATE opt.campaign_cfg SET last_day_done=NULL, quality_through=current_date-1, sale_lag_days=0`); wf('zaAutopilot00001'); wf('zaApply000000001'); eq('кампания остановлена при CAC выше потолка', [(await get()).campaign.is_running, sql(`SELECT paused_rule FROM opt.campaign_cfg WHERE campaign_id='101'`)], [false, 'cac_ceiling']);
+    // запуск вручную: пока сеть не подтвердила, кампания считается остановленной
+    sql(`SELECT opt.request_resume('101')`); await set({ ignoreStart: true }); wf('zaApply000000001'); eq('запуск не подтверждён: пауза сохранена', sql(`SELECT (paused_at IS NOT NULL)||':'||(SELECT status FROM opt.decision WHERE action='resume') FROM opt.campaign_cfg WHERE campaign_id='101'`), 'true:queued');
+    await set({ ignoreStart: false }); sql(`UPDATE opt.decision SET claimed_at=NULL WHERE status='queued'`); wf('zaApply000000001'); eq('запуск подтверждён', [(await get()).campaign.is_running, sql(`SELECT (paused_at IS NULL)||':'||(SELECT status FROM opt.decision WHERE action='resume') FROM opt.campaign_cfg WHERE campaign_id='101'`)], [true, 'true:applied']);
     eq('ошибок авторизации не было', (await get()).badAuth, 0);
     // ключи не осели в n8n
     const dump = fs.readdirSync(path.join(dir, '.n8n')).filter(f => /sqlite/.test(f)).map(f => fs.readFileSync(path.join(dir, '.n8n', f), 'latin1')).join(''); eq('ключей нет в базе n8n', secrets.filter(x => dump.includes(x)), []);

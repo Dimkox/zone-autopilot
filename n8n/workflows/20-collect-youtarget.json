@@ -267,7 +267,7 @@
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "parameters": {
-        "content": "## Сбор расхода\nПоказы и расход по каждой зоне за сегодня и 3 прошлых дня (в первый раз за 30 дней), состояние зон в сети, ставка кампании.",
+        "content": "## Сбор расхода\nПоказы и расход по каждой зоне за сегодня и 3 прошлых дня (в первый раз за 30 дней), состояние зон в сети, ставка кампании. Затем win-rate по зонам: он необязателен, без него сбор всё равно считается завершённым.",
         "width": 520,
         "height": 200
       },
@@ -343,6 +343,136 @@
       "position": [
         1320,
         480
+      ]
+    },
+    {
+      "name": "Дни для win-rate",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT c.campaign_id, to_char(current_date - g, 'YYYY-MM-DD') AS day FROM opt.campaign_cfg c, generate_series(0, CASE WHEN EXISTS (SELECT 1 FROM opt.zone_spend s WHERE s.campaign_id=c.campaign_id AND s.bids IS NOT NULL) THEN 3 ELSE 13 END) g WHERE c.campaign_id=$1 AND EXISTS (SELECT 1 FROM opt.zone_spend s WHERE s.campaign_id=c.campaign_id AND s.stat_date=current_date-g) ORDER BY 2",
+        "options": {
+          "queryReplacement": "={{ [$('Кампании').item.json.campaign_id] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "zaCollec-wr01",
+      "position": [
+        1900,
+        300
+      ]
+    },
+    {
+      "name": "Есть дни",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ !!$json.day }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "zaCollec-wr02",
+      "position": [
+        2120,
+        300
+      ]
+    },
+    {
+      "name": "Win-rate по зонам",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.YOUTARGET_API_URL }}/stat/report/nested",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ date_from: $json.day, date_to: $json.day, timezone: 3, campaign_ids: [Number($json.campaign_id)], group_by: ['zone'], metrics: ['bids', 'imps'], sort_by: ['bids'], sort_order: 'desc', limit: 1000, offset: 0, skip_summary: true }) }}",
+        "options": {
+          "timeout": 60000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 300
+            }
+          },
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "zaYoutarget00001",
+          "name": "YouTarget API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "id": "zaCollec-wr03",
+      "position": [
+        2340,
+        300
+      ],
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "name": "Записать win-rate",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.load_bids($1, $2::date, $3::jsonb) AS zones",
+        "options": {
+          "queryReplacement": "={{ [$('Дни для win-rate').item.json.campaign_id, $('Дни для win-rate').item.json.day, JSON.stringify($json)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "zaCollec-wr04",
+      "position": [
+        2560,
+        300
       ]
     }
   ],
@@ -451,6 +581,50 @@
         [
           {
             "node": "Настройки из .env",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Загрузка завершена": {
+      "main": [
+        [
+          {
+            "node": "Дни для win-rate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Дни для win-rate": {
+      "main": [
+        [
+          {
+            "node": "Есть дни",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть дни": {
+      "main": [
+        [
+          {
+            "node": "Win-rate по зонам",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Win-rate по зонам": {
+      "main": [
+        [
+          {
+            "node": "Записать win-rate",
             "type": "main",
             "index": 0
           }

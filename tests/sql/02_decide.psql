@@ -4,15 +4,15 @@ SELECT t.zone('1','1:a',10,2.9), t.zone('1','2:a',10,3.2), t.zone('1','3:a',10,1
        t.zone('1','7:a',10,60,87,22), t.zone('1','8:a',10,30,20,5), t.zone('1','9:a',10,605,877,218), t.zone('1','10:a',10,2), t.zone('1','10:b',10,2), t.zone('1','10:c',10,3.05), t.zone('1','11:lock',10,50), t.zone('1','12:a',10,5,20,8,1);
 INSERT INTO opt.zone_state(campaign_id,zone_id,locked) VALUES('1','11:lock',true);
 SELECT opt.decide('1');
-SELECT t.eq('$2.9, 0 лидов: рано', t.act('1','1:a'), 'weight:value_message'), t.eq('$3.2, 0 лидов', t.act('1','2:a'), 'kill:msg_cost'), t.eq('$10, 15 лидов', t.act('1','3:a'), 'weight:value_message'),
-       t.eq('$10, 4 лида', t.act('1','4:a'), 'kill:msg_cost'), t.eq('$20, 0 квалов: рано', t.act('1','5:a'), 'weight:value_message'), t.eq('$21.5, 0 квалов', t.act('1','6:a'), 'kill:qual_cost'),
+SELECT t.eq('$2.9, 0 лидов: рано', t.act('1','1:a'), 'weight:value_message'), t.eq('$3.2, 0 лидов', t.act('1','2:a'), 'kill:msg_cost'), t.eq('$10, 15 лидов: ровно по цели, ставку не трогаем', t.act('1','3:a'), NULL::text),
+       t.eq('$10, 4 лида', t.act('1','4:a'), 'kill:msg_cost'), t.eq('$20, 0 квалов: рано', t.act('1','5:a'), NULL::text), t.eq('$21.5, 0 квалов', t.act('1','6:a'), 'kill:qual_cost'),
        t.eq('дорогой лид: только ставка', t.act('1','8:a'), 'weight:value_message'), t.eq('$605, 0 продаж', t.act('1','9:a'), 'kill:sale_cost'),
        t.eq('хвост источника', t.act('1','10:a'), 'kill:source_msg_cost'), t.eq('закреплённая зона', t.act('1','11:lock'), NULL::text), t.eq('отличная зона не дороже базовой ставки', t.act('1','12:a'), NULL::text);
 SELECT t.eq('коэффициент $30/20 лидов', (SELECT new_weight FROM opt.decision WHERE unit_id='8:a'), 0.51::float8);
 -- качество ждёт выгрузки
 SELECT t.camp('2'); SELECT t.bg('2'); SELECT t.zone('2','1:q',3,25,36); UPDATE opt.campaign_cfg SET quality_through=NULL WHERE campaign_id='2'; SELECT opt.decide('2');
-SELECT t.eq('нет выгрузки: зона жива', t.act('2','1:q'), 'weight:value_message');
-UPDATE opt.campaign_cfg SET quality_through=current_date-4 WHERE campaign_id='2'; SELECT opt.decide('2'); SELECT t.eq('день ещё не разобран', t.act('2','1:q'), 'weight:value_message');
+SELECT t.eq('нет выгрузки: зона жива', t.act('2','1:q'), NULL::text);
+UPDATE opt.campaign_cfg SET quality_through=current_date-4 WHERE campaign_id='2'; SELECT opt.decide('2'); SELECT t.eq('день ещё не разобран', t.act('2','1:q'), NULL::text);
 UPDATE opt.campaign_cfg SET quality_through=current_date-3 WHERE campaign_id='2'; SELECT opt.decide('2'); SELECT t.eq('разобран: пустые лиды отключаются', t.act('2','1:q'), 'kill:qual_cost');
 SELECT t.eq('старые решения погашены', (SELECT count(*) FROM opt.decision WHERE campaign_id='2' AND unit_id='1:q' AND status='queued'), 1::bigint);
 -- суточный лимит и крупные зоны

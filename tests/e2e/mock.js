@@ -30,7 +30,14 @@ http.createServer((q, r) => {
       }
       if (q.method === 'PUT' && P === '/selective_coeffs') { S.writes.push(b); if (b.mode !== 'percent' || typeof b.coeff !== 'number') return J(r, 400, {}); S.zones[b.zone_id].coeff = b.coeff * 100 / S.scale; return J(r, 204); }
       if (q.method === 'PUT' && P === '/selective_coeffs/filter') { S.writes.push(b); S.zones[b.zone_id].enabled = b.enabled; return J(r, 204); }
-      if (q.method === 'POST' && P === '/campaigns/batch/status') { S.writes.push(b); S.campaign.is_running = b.status === 'start'; return J(r, 204); }
+      if (q.method === 'POST' && P === '/campaigns/batch/status') { S.writes.push(b); if (!(S.ignoreStart && b.status === 'start')) S.campaign.is_running = b.status === 'start'; return J(r, 204); }
+      if (q.method === 'POST' && P === '/campaigns/101/rec_cost') return J(r, 200, { all_views: 1e6, available_views: 4e5, rec_cost: 6.82, min_cost: 0.5 });
+      if (q.method === 'POST' && P === '/stat/report/nested') {
+        if (b.group_by?.[0] === 'campaign_id') return J(r, 200, { items: [{ campaign_id: 101, imps: { current: 400 }, bids: { current: 10000 } }] });
+        const okBody = b.date_from === b.date_to && b.group_by?.[0] === 'zone' && b.metrics?.includes('bids') && b.campaign_ids?.[0] === 101 && b.limit <= 1000; S.reports = (S.reports || 0) + 1;
+        if (!okBody || S.noStat) return J(r, okBody ? 403 : 422, { message: 'Permission denied' });
+        return J(r, 200, { items: Object.keys(S.zones).filter(z => S.spend[z]?.[b.date_from]).map(z => { const imps = Math.round(S.spend[z][b.date_from] / 1.5 * 1000); return { zone: z, imps, bids: imps * 10 }; }) });
+      }
       if (P === '/campaigns/101') return J(r, 200, S.campaign);
     }
     J(r, 404, { path: p });

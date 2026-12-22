@@ -32,7 +32,7 @@ SELECT t.eq('шаг не больше 30%', (SELECT round(target_msg::numeric,3)
 SELECT t.camp('92'); SELECT t.zone('92','1:a',10,500,200,50,10); DO $$ BEGIN FOR i IN 1..6 LOOP UPDATE opt.campaign_cfg SET last_calibration=NULL WHERE campaign_id='92'; PERFORM opt.calibrate('92'); END LOOP; END $$;
 SELECT t.eq('граница x2 от цели', (SELECT round(target_qual::numeric,2) FROM opt.campaign_cfg WHERE campaign_id='92'), 5.56);
 -- одна кампания с ошибкой не роняет остальные
-SELECT t.camp('91'); SELECT t.bg('91'); SELECT t.camp('90'); SELECT t.zone('90','1:a',1,5,5); UPDATE opt.campaign_cfg SET last_day_done=current_date WHERE campaign_id NOT IN ('90','91'); ALTER TABLE opt.decision ADD CONSTRAINT boom CHECK (campaign_id<>'90') NOT VALID; UPDATE opt.campaign_cfg SET weight_min_imps=0 WHERE campaign_id='90';
+SELECT t.camp('91'); SELECT t.bg('91'); SELECT t.camp('90'); SELECT t.zone('90','1:a',1,5,1); UPDATE opt.campaign_cfg SET last_day_done=current_date WHERE campaign_id NOT IN ('90','91'); ALTER TABLE opt.decision ADD CONSTRAINT boom CHECK (campaign_id<>'90') NOT VALID; UPDATE opt.campaign_cfg SET weight_min_imps=0 WHERE campaign_id='90';
 SELECT t.eq('изоляция сбоя', (SELECT string_agg(campaign_id||(result->>'status'), ',' ORDER BY campaign_id) FROM opt.run_all() WHERE campaign_id IN ('90','91')), '90error,91done');
 -- ручное возобновление
 INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,status,applied_at) VALUES('6','campaign','6','resume','manual','applied',now()); DELETE FROM opt.decision WHERE campaign_id='6' AND action='pause'; UPDATE opt.campaign_cfg SET last_day_done=NULL WHERE campaign_id='6'; SELECT opt.daily_run('6');

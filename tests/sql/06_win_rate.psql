@@ -1,0 +1,34 @@
+-- зона с заданными показами и ставками в аукционах: день, показы, ставки
+CREATE FUNCTION t.imp(c text, z text, d int, i bigint, b bigint DEFAULT NULL) RETURNS void LANGUAGE sql AS $$ INSERT INTO opt.zone_spend(campaign_id,zone_id,stat_date,impressions,spend,bids) VALUES (c,z,current_date-d,i,i*0.0015,b) $$;
+CREATE FUNCTION t.cut(c text, z text, d int, w float8 DEFAULT .5) RETURNS void LANGUAGE sql AS $$
+  INSERT INTO opt.decision(campaign_id,unit_id,action,rule,old_weight,new_weight,status,applied_at) VALUES (c,z,'weight','value_message',1,w,'applied',current_date-d+interval '7 hours 20 min');
+  INSERT INTO opt.zone_state(campaign_id,zone_id,weight,since) VALUES (c,z,w,now()-interval '9 days') $$;
+CREATE FUNCTION t.col(c text) RETURNS text LANGUAGE sql AS $$ SELECT coalesce(string_agg(zone_id||':'||new_weight||'→'||old_weight,',' ORDER BY zone_id),'') FROM opt.collapsed(c) $$;
+-- загрузка
+SELECT t.camp('1'); SELECT t.imp('1','1:a',1,1000), t.imp('1','1:b',1,2000), t.imp('1','1:c',1,3000), t.imp('1','1:d',1,500);
+SELECT t.eq('ставки: число и объект, мусор пропущен', opt.load_bids('1',current_date-1,'{"items":[{"zone":"1:a","bids":4000},{"zone":"1:b","bids":{"current":4000}},{"zone":"1:c","bids":null},{"zone":"1:d","bids":10},{"zone":"9:z","bids":5},{"bids":1}]}'), 2);
+SELECT t.eq('win-rate кампании', (SELECT win_rate FROM opt.v_win_rate WHERE campaign_id='1'), 0.375::float8), t.eq('ставок меньше, чем показов: не верим', (SELECT bids FROM opt.zone_spend WHERE zone_id='1:d'), NULL::bigint);
+SELECT t.eq('ошибка сети не роняет сбор', opt.load_bids('1',current_date-1,'{"message":"Permission denied"}')+opt.load_bids('1',current_date-1,NULL)+opt.load_bids('1',current_date-1,'{"items":[]}'), 0); SELECT t.eq('предупреждение одно', (SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'bids:%'), 1::bigint);
+-- обвал: ставка вдвое, win-rate в 10 раз
+SELECT t.camp('2'); SELECT t.imp('2','1:fall',d,5000,10000), t.imp('2','1:ok',d,5000,10000), t.imp('2','1:ctl',d,5000,10000), t.imp('2','1:new',d,5000,10000) FROM generate_series(5,9) d;
+SELECT t.imp('2','1:fall',d,500,10000), t.imp('2','1:ok',d,3000,10000), t.imp('2','1:ctl',d,5000,10000), t.imp('2','1:new',d,5000,10000) FROM generate_series(1,3) d; SELECT t.cut('2','1:fall',4), t.cut('2','1:ok',4), t.cut('2','1:new',2);
+SELECT t.eq('обвал замечен, обычное снижение и свежая правка нет', t.col('2'), '1:fall:0.5→1');
+UPDATE opt.zone_spend SET bids=NULL WHERE campaign_id='2'; SELECT t.eq('без данных о ставках: по показам', t.col('2'), '1:fall:0.5→1');
+-- весь рынок просел: дело не в нашей ставке
+UPDATE opt.zone_spend SET impressions=impressions/10 WHERE campaign_id='2' AND zone_id='1:ctl' AND stat_date>current_date-4; SELECT t.eq('просела вся кампания: не обвал', t.col('2'), ''); 
+-- зона пропала из выдачи совсем
+SELECT t.camp('3'); SELECT t.imp('3',z,d,5000) FROM generate_series(5,9) d, unnest(ARRAY['1:gone','1:ctl']) z; SELECT t.imp('3','1:ctl',d,5000) FROM generate_series(1,3) d; SELECT t.cut('3','1:gone',4,.8); SELECT t.eq('ноль показов после снижения', t.col('3'), '1:gone:0.8→1');
+UPDATE opt.zone_state SET locked=true, lock_reason='manual' WHERE campaign_id='3'; SELECT t.eq('закреплённую не трогаем', t.col('3'), '');
+-- решение: вернуть и месяц не снижать; отключает только обычный тест
+SELECT t.camp('4'); SELECT t.bg('4'); SELECT t.imp('4','1:z',d,400,800) FROM generate_series(5,9) d; SELECT t.imp('4','1:z',d,5,800), t.imp('4','1:c',d,400,800) FROM generate_series(1,3) d; SELECT t.imp('4','1:c',d,400,800) FROM generate_series(5,9) d; SELECT t.cut('4','1:z',4);
+SELECT opt.decide('4'); SELECT t.eq('ставка возвращена', (SELECT rule||old_weight||'→'||new_weight FROM opt.decision WHERE campaign_id='4' AND unit_id='1:z' AND status='queued'), 'win_rate0.5→1');
+UPDATE opt.decision SET status='applied', applied_at=now() WHERE campaign_id='4' AND rule='win_rate'; UPDATE opt.zone_state SET weight=1 WHERE campaign_id='4'; SELECT opt.decide('4'); SELECT t.eq('и больше не снижается', t.act('4','1:z'), NULL::text);
+UPDATE opt.decision SET applied_at=now()-interval '31 days' WHERE campaign_id='4' AND rule='win_rate'; SELECT opt.decide('4'); SELECT t.eq('через месяц можно снова', t.act('4','1:z'), 'weight:value_message');
+SELECT t.zone('4','1:z',2,5); SELECT opt.decide('4'); SELECT t.eq('дорогую зону отключает тест', t.act('4','1:z'), 'kill:msg_cost');
+-- снижение только при свидетельствах
+SELECT t.camp('5'); SELECT t.bg('5'); SELECT t.zone('5','1:target',5,20.7,30), t.zone('5','1:dear',5,20.7,20), t.zone('5','1:cheap',5,20.7,60); SELECT opt.decide('5');
+SELECT t.eq('лид ровно по цели', t.act('5','1:target'), NULL::text), t.eq('лид в 1.5 раза дороже', t.act('5','1:dear'), 'weight:value_message'), t.eq('дешёвый лид', t.act('5','1:cheap'), NULL::text);
+-- перепроверка идёт на прежней ставке
+SELECT t.camp('6'); SELECT t.bg('6'); INSERT INTO opt.zone_state(campaign_id,zone_id,state,weight,kill_rule,kill_p,since) VALUES ('6','1:r','killed',.9,'msg_cost',.04,now()-interval '31 days'); SELECT opt.decide('6'); SELECT t.eq('retest не на 30% ставки', (SELECT action||new_weight FROM opt.decision WHERE campaign_id='6' AND unit_id='1:r'), 'retest0.9');
+-- отчёт
+SELECT t.camp('7'); SELECT t.bg('7'); UPDATE opt.zone_spend SET bids=impressions*25 WHERE campaign_id='7'; SELECT opt.daily_run('7'); SELECT t.eq('отчёт: win-rate и ставка ниже рынка', (SELECT body LIKE E'%Win-rate за 7 дней: 4.0\%. Ставка ниже рынка%' FROM opt.outbox WHERE dedupe_key LIKE 'run:7:%'), true);
