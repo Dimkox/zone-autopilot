@@ -1,0 +1,39 @@
+// Проверка ключей и настроек до запуска. Только чтение: ничего не меняет ни в YouTarget, ни в Keitaro.
+const E = process.env; let bad = 0, warn = 0;
+const say = (l, t) => { if (l === 'НЕТ') bad++; if (l === '!') warn++; console.log(`${l.padEnd(4)} ${t}`); };
+const call = async (url, o = {}) => { const r = await fetch(url, { ...o, signal: AbortSignal.timeout(20000) }); let b = null; try { b = await r.json(); } catch {} return { s: r.status, b }; };
+const safe = async (name, f) => { try { await f(); } catch (e) { say('НЕТ', `${name}: ${e.cause?.code || e.message}`); } };
+const msk = n => new Date(Date.now() + 3 * 36e5 - n * 864e5).toISOString().slice(0, 10);
+(async () => {
+  const yt = { headers: { Authorization: `Token ${E.YOUTARGET_API_TOKEN}` } };
+  for (const id of (E.YOUTARGET_CAMPAIGN_IDS || '').split(',').map(x => x.trim()).filter(Boolean)) await safe(`YouTarget ${id}`, async () => {
+    const c = await call(`${E.YOUTARGET_API_URL}/campaigns/${id}`, yt);
+    if (c.s !== 200) return say('НЕТ', `YouTarget: кампания ${id}, ответ ${c.s}. Проверьте токен и ID`);
+    say('ок', `YouTarget: кампания ${id}, оплата ${c.b.payment_model}, ставка ${c.b.cost}, ${c.b.is_running ? 'работает' : 'остановлена'}`);
+    if (c.b.optimization_type) say('НЕТ', `кампания ${id}: выключите оптимизацию YouTarget (${c.b.optimization_type})`);
+    const r = +c.b.cost / +E.BASE_CPM; if (!(r >= 0.2 && r <= 5)) say('НЕТ', `кампания ${id}: ставка ${c.b.cost} не похожа на BASE_CPM=${E.BASE_CPM}. Поставьте в .env ставку в долларах`);
+    if (/smart/i.test(c.b.payment_model || '')) say('!', `кампания ${id}: SMART CPM, коэффициент ограничит максимум ставки, а не саму ставку`);
+    const z = await call(`${E.YOUTARGET_API_URL}/selective_coeffs?campaign_id=${id}&date_from=${msk(29)}&date_to=${msk(0)}&currency_num=840&per_page=100&page=1`, yt);
+    if (z.s !== 200 || !Array.isArray(z.b?.items)) return say('НЕТ', `YouTarget: список зон, ответ ${z.s}`);
+    if (z.b.is_editable === false) say('НЕТ', `кампания ${id}: зоны менять нельзя (${z.b.lock_reason}). Выключите автоправила`); else say('ок', `зоны доступны для правок, показано ${z.b.items.length} из ${z.b.page_info?.total_count}`);
+    const m = {}; for (const i of z.b.items) m[i.coeff] = (m[i.coeff] || 0) + 1; const top = Object.entries(m).sort((a, b) => b[1] - a[1])[0];
+    if (top) say(['1', '100'].includes(top[0]) ? 'ок' : '!', `100% ставки в этой сети записывается как ${top[0]}`); else say('!', 'зон пока нет: единица коэффициента определится после первых показов');
+  });
+  await safe('Keitaro', async () => {
+    const zp = E.KEITARO_ZONE_PARAM || 'sub_id_1', cp = E.KEITARO_CAMPAIGN_PARAM || 'sub_id_2';
+    const k = await call(`${E.KEITARO_URL.replace(/\/+$/, '')}/admin_api/v1/conversions/log`, { method: 'POST', headers: { 'Api-Key': E.KEITARO_API_KEY, 'content-type': 'application/json' },
+      body: JSON.stringify({ range: { from: msk(30), to: msk(0), timezone: 'Europe/Moscow' }, columns: ['conversion_id', 'sub_id', 'status', 'click_datetime', 'postback_datetime', 'revenue', zp, cp], sort: [{ name: 'postback_datetime', order: 'DESC' }], limit: 500, offset: 0 }) });
+    const rows = k.b?.rows ?? k.b; if (k.s !== 200 || !Array.isArray(rows)) return say('НЕТ', `Keitaro: журнал конверсий, ответ ${k.s} ${JSON.stringify(k.b || '').slice(0, 200)}`);
+    say('ок', `Keitaro: журнал конверсий читается, последних записей ${rows.length}`); if (!rows.length) return say('!', 'конверсий за 30 дней нет: проверить статусы и зоны пока не на чем');
+    const miss = ['sub_id', 'status', 'click_datetime', 'postback_datetime', 'conversion_id'].filter(c => rows.every(r => r[c] === undefined)); if (miss.length) say('НЕТ', `Keitaro не вернул колонки: ${miss.join(', ')}`);
+    const known = ['lead', 'reg', 'registration', 'reject', 'rejected', 'sale', 'trash'], st = {}; for (const r of rows) st[r.status] = (st[r.status] || 0) + 1;
+    for (const [s, n] of Object.entries(st)) say(known.includes(String(s).toLowerCase()) ? 'ок' : 'НЕТ', `статус «${s}»: ${n}${known.includes(String(s).toLowerCase()) ? '' : ', неизвестен. Добавьте его в opt.status_map'}`);
+    const pop = rows.filter(r => /^\d+(:|%3A)/i.test(r[zp] || '')); say(pop.length ? 'ок' : '!', `зона YouTarget в ${zp}: у ${pop.length} из ${rows.length}`);
+    if (pop.length) { const camp = pop.filter(r => r[cp]).length; say(camp ? 'ок' : '!', `ID кампании в ${cp}: у ${camp} из ${pop.length}${camp ? '' : '. С одной кампанией это не мешает'}`); }
+    const p = (n, f) => rows.filter(r => f(String(r.status).toLowerCase())).length; const regs = new Set(rows.filter(r => /^reg/.test(r.status)).map(r => r.sub_id)), leads = new Set(rows.filter(r => r.status === 'lead').map(r => r.sub_id));
+    const lost = [...regs].filter(x => !leads.has(x)).length; if (lost) say('!', `у ${lost} квалификаций нет отдельного лида в Keitaro: выгрузка перезаписывает старт диалога. Автопилот восстановит его сам, но отчёты Keitaro занижены`);
+  });
+  if (E.TELEGRAM_BOT_TOKEN) await safe('Telegram', async () => { const c = await call(`${E.TELEGRAM_API_URL}/bot${E.TELEGRAM_BOT_TOKEN}/getChat?chat_id=${encodeURIComponent(E.TELEGRAM_CHAT_ID)}`); say(c.b?.ok ? 'ок' : 'НЕТ', c.b?.ok ? 'Telegram: чат доступен' : `Telegram: ${c.b?.description || c.s}`); });
+  else say('!', 'Telegram не настроен: сообщения будут копиться в базе');
+  console.log(bad ? `\nНайдено проблем: ${bad}. Исправьте их до запуска.` : `\nМожно запускать${warn ? `, предупреждений: ${warn}` : ''}.`); process.exit(bad ? 1 : 0);
+})();
