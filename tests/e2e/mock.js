@@ -1,6 +1,6 @@
 // Имитация YouTarget, Keitaro и Telegram для сквозного теста. Состояние в памяти, управление через /_state и /_set.
 const http = require('http');
-const S = { conversions: [], zones: {}, spend: {}, campaign: { id: 101, cost: 1.5, payment_model: 'cpm', optimization_type: null, is_running: true }, sent: [], writes: [], tgDown: false, badChat: false, updates: [], fail: {}, badAuth: 0, editable: true, scale: 100, wrapRows: true };
+const S = { conversions: [], zones: {}, spend: {}, campaign: { id: 101, cost: 1.5, payment_model: 'cpm', optimization_type: null, is_running: true }, sent: [], writes: [], tgDown: false, badChat: false, updates: [], fail: {}, badAuth: 0, editable: true, scale: 100, wrapRows: true, visits: {}, dayLimit: 5000 };
 const J = (r, c, b) => { r.writeHead(c, { 'content-type': 'application/json' }); r.end(b === undefined ? '' : JSON.stringify(b)); };
 http.createServer((q, r) => {
   let raw = ''; q.on('data', d => raw += d); q.on('end', () => {
@@ -12,6 +12,12 @@ http.createServer((q, r) => {
       if (q.headers['api-key'] !== 'kt-test-key') { S.badAuth++; return J(r, 401, {}); }
       const cols = b.columns; const rows = S.conversions.slice(b.offset, b.offset + b.limit).map(x => Object.fromEntries(cols.map(c => [c, x[c] ?? ''])));
       S.pages = (S.pages || 0) + 1; return J(r, 200, S.wrapRows ? { rows, total: S.conversions.length } : rows);
+    }
+    if (p === '/admin_api/v1/report/build') {
+      if (q.headers['api-key'] !== 'kt-test-key') { S.badAuth++; return J(r, 401, {}); }
+      if (S.noVisits) return J(r, 422, { error: 'Metric lp_clicks is not found' });
+      const [z, c] = b.grouping, sum = {}; for (const [d, zs] of Object.entries(S.visits)) if (d >= b.range.from && d <= b.range.to) for (const [k, v] of Object.entries(zs)) { const o = sum[k] = sum[k] || { [z]: k.replace(':', '%3A'), [c]: '101', clicks: 0, lp_clicks: 0, bots: 0 }; o.clicks += v[0]; o.lp_clicks += v[1]; }
+      const rows = Object.values(sum); return J(r, 200, { rows: rows.slice(0, b.limit), total: rows.length + (S.cutRows || 0) });
     }
     if (p === '/admin_api/v1/campaigns') return J(r, 200, [{ id: 1 }, { id: 2 }]);
     if (p === '/admin_api/v1/clicks/log') return J(r, 200, { rows: [], total: 7 });
@@ -33,11 +39,15 @@ http.createServer((q, r) => {
       if (q.method === 'POST' && P === '/campaigns/batch/status') { S.writes.push(b); if (!(S.ignoreStart && b.status === 'start')) S.campaign.is_running = b.status === 'start'; return J(r, 204); }
       if (q.method === 'POST' && P === '/campaigns/101/rec_cost') return J(r, 200, { all_views: 1e6, available_views: 4e5, rec_cost: 6.82, min_cost: 0.5 });
       if (q.method === 'POST' && P === '/stat/report/nested') {
+        if (b.group_by?.[0] === 'datetime') { S.totals = (S.totals || 0) + 1; if (b.currency_num !== 840 || !b.metrics?.includes('advspent')) return J(r, 422, {});
+          const t = {}; for (const o of Object.values(S.spend)) for (const [d, v] of Object.entries(o)) if (d >= b.date_from && d <= b.date_to) t[d] = (t[d] || 0) + v; return J(r, 200, { items: Object.entries(t).map(([d, v]) => ({ datetime: d, advspent: { current: v * (S.totalK || 1) } })) }); }
         if (b.group_by?.[0] === 'campaign_id') return J(r, 200, { items: [{ campaign_id: 101, imps: { current: 400 }, bids: { current: 10000 } }] });
         const okBody = b.date_from === b.date_to && b.group_by?.[0] === 'zone' && b.metrics?.includes('bids') && b.campaign_ids?.[0] === 101 && b.limit <= 1000; S.reports = (S.reports || 0) + 1;
         if (!okBody || S.noStat) return J(r, okBody ? 403 : 422, { message: 'Permission denied' });
         return J(r, 200, { items: Object.keys(S.zones).filter(z => S.spend[z]?.[b.date_from]).map(z => { const imps = Math.round(S.spend[z][b.date_from] / 1.5 * 1000); return { zone: z, imps, bids: imps * 10 }; }) });
       }
+      if (P === '/campaigns/101/limits') return J(r, 200, { id: 101, limit_money: null, limit_money_day: S.dayLimit, currency_id: 1 });
+      if (q.method === 'PUT' && P === '/campaigns/101/cost_update') { S.writes.push(b); if (!(+b.cost > 0) || Object.keys(b).length !== 1) return J(r, 422, {}); S.campaign.cost = +b.cost; return J(r, 204); }
       if (P === '/campaigns/101') return J(r, 200, S.campaign);
     }
     J(r, 404, { path: p });

@@ -42,7 +42,7 @@
         "operation": "executeQuery",
         "query": "SELECT opt.sync_config($1::jsonb) AS campaigns",
         "options": {
-          "queryReplacement": "={{ [JSON.stringify({campaign_ids: $env.YOUTARGET_CAMPAIGN_IDS, mode: $env.OPTIMIZER_MODE, target_lead: $env.TARGET_LEAD, target_qual: $env.TARGET_QUAL, target_cac: $env.TARGET_CAC, max_cac: $env.MAX_CAC, base_cpm: $env.BASE_CPM, holdout_percent: $env.HOLDOUT_PERCENT})] }}"
+          "queryReplacement": "={{ [JSON.stringify({campaign_ids: $env.YOUTARGET_CAMPAIGN_IDS, mode: $env.OPTIMIZER_MODE, target_lead: $env.TARGET_LEAD, target_qual: $env.TARGET_QUAL, target_cac: $env.TARGET_CAC, max_cac: $env.MAX_CAC, base_cpm: $env.BASE_CPM, max_cpm: $env.MAX_CPM, holdout_percent: $env.HOLDOUT_PERCENT})] }}"
         }
       },
       "credentials": {
@@ -267,9 +267,9 @@
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "parameters": {
-        "content": "## Сбор расхода\nПоказы и расход по каждой зоне за сегодня и 3 прошлых дня (в первый раз за 30 дней), состояние зон в сети, ставка кампании. Затем win-rate по зонам: он необязателен, без него сбор всё равно считается завершённым.",
+        "content": "## Сбор расхода\nПоказы и расход по каждой зоне за сегодня и 3 прошлых дня (в первый раз за 30 дней), состояние зон в сети, ставка кампании. Затем win-rate по зонам, итог кампании по дням и дневной лимит: они необязательны, без них сбор всё равно считается завершённым.",
         "width": 520,
-        "height": 200
+        "height": 240
       },
       "id": "zaCollec-note",
       "position": [
@@ -474,6 +474,145 @@
         2560,
         300
       ]
+    },
+    {
+      "name": "Итог кампании по дням",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.YOUTARGET_API_URL }}/stat/report/nested",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ date_from: $now.setZone('Europe/Moscow').minus({ days: 8 }).toFormat('yyyy-MM-dd'), date_to: $now.setZone('Europe/Moscow').toFormat('yyyy-MM-dd'), timezone: 3, currency_num: 840, campaign_ids: [Number($('Кампании').item.json.campaign_id)], group_by: ['datetime'], timestep: 'day', metrics: ['advspent'], limit: 100, offset: 0, skip_summary: true }) }}",
+        "options": {
+          "timeout": 60000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 300
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "zaYoutarget00001",
+          "name": "YouTarget API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "id": "zaCollec-total",
+      "position": [
+        1900,
+        520
+      ],
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "name": "Записать итог",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.load_totals($1, $2::jsonb) AS days",
+        "options": {
+          "queryReplacement": "={{ [$('Кампании').item.json.campaign_id, JSON.stringify($json.body ?? { error: $json.error?.message ?? $json.error ?? 'нет ответа' })] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "zaCollec-loadt",
+      "position": [
+        2120,
+        520
+      ]
+    },
+    {
+      "name": "Дневной лимит",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.YOUTARGET_API_URL }}/campaigns/{{ $('Кампании').item.json.campaign_id }}/limits",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 300
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "zaYoutarget00001",
+          "name": "YouTarget API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "id": "zaCollec-limit",
+      "position": [
+        1900,
+        740
+      ],
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "name": "Записать лимит",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.load_limits($1, $2::jsonb)",
+        "options": {
+          "queryReplacement": "={{ [$('Кампании').item.json.campaign_id, JSON.stringify($json.body ?? { error: $json.error?.message ?? $json.error ?? 'нет ответа' })] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "zaCollec-loadl",
+      "position": [
+        2120,
+        740
+      ]
     }
   ],
   "connections": {
@@ -594,6 +733,16 @@
             "node": "Дни для win-rate",
             "type": "main",
             "index": 0
+          },
+          {
+            "node": "Итог кампании по дням",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Дневной лимит",
+            "type": "main",
+            "index": 0
           }
         ]
       ]
@@ -625,6 +774,28 @@
         [
           {
             "node": "Записать win-rate",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Итог кампании по дням": {
+      "main": [
+        [
+          {
+            "node": "Записать итог",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Дневной лимит": {
+      "main": [
+        [
+          {
+            "node": "Записать лимит",
             "type": "main",
             "index": 0
           }

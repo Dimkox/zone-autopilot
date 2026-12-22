@@ -39,6 +39,7 @@ x-n8n: &n8n
     TARGET_LEAD: ${TARGET_LEAD:-0.69}
     TARGET_QUAL: ${TARGET_QUAL:-2.78}
     BASE_CPM: ${BASE_CPM:-1.5}
+    MAX_CPM: ${MAX_CPM:-}
     HOLDOUT_PERCENT: ${HOLDOUT_PERCENT:-0}
   volumes: [n8n_data:/home/node/.n8n, ./n8n:/project/n8n:ro, ./scripts:/project/scripts:ro]
 

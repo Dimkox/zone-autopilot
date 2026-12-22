@@ -10,11 +10,12 @@ case "${1:-help}" in
 \pset null '—'
 SELECT campaign_id AS кампания, mode AS режим, round(spend::numeric,2) AS расход, leads AS лиды, round(cost_per_lead::numeric,2) AS лид, quals AS квалы, sales AS продажи, round(cac::numeric) AS cac, lead_status, sale_status, paused_at::timestamp(0) AS пауза FROM opt.v_campaign_status;
 SELECT campaign_id AS кампания, last_day_done AS расчёт, quality_through AS разобрано_по, spend_loaded_at::timestamp(0) AS youtarget, events_loaded_at::timestamp(0) AS keitaro, breaker_until::timestamp(0) AS предохранитель_до, canary_filter AS блок_проверен, canary_coeff AS ставка_проверена FROM opt.campaign_cfg WHERE network='youtarget';
+SELECT c.campaign_id AS кампания, b.seen AS визиты_видны, b.usable AS клики_ленда_годятся, round((100*b.ctr)::numeric,1) AS ctr_ленда, round((100*b.blind_spend/nullif(b.spend,0))::numeric) AS слепой_расход_проц, c.base_cpm AS ставка, c.max_cpm AS потолок, c.day_limit AS дневной_лимит, c.ramp_hold AS не_поднимать_до FROM opt.campaign_cfg c, opt.click_basis(c.campaign_id) b WHERE c.network='youtarget';
 SELECT status, action, count(*) FROM opt.decision WHERE created_at > now()-interval '7 days' GROUP BY 1,2 ORDER BY 1,2;
 SQL
   ;;
   runs) q -q -c "SELECT r.id AS расчёт, r.campaign_id AS кампания, r.started_at::timestamp(0) AS когда, r.healthy AS данные_ок, count(d.id) AS решений, count(d.id) FILTER (WHERE d.status='applied') AS применено FROM opt.run r LEFT JOIN opt.decision d ON d.run_id=r.id GROUP BY r.id ORDER BY r.id DESC LIMIT 15";;
-  zones) echo "SELECT zone_id, state, weight, locked, round(spend::numeric,2) spend, msgs leads, quals, sales, kill_rule FROM opt.v_zone WHERE campaign_id=:'c' ORDER BY spend DESC LIMIT 50;" | q -q -v c="${2:?кампания}";;
+  zones) echo "SELECT zone_id, state, weight, locked, round(spend::numeric,2) spend, (SELECT visits FROM opt.v_zone_click k WHERE k.campaign_id=v.campaign_id AND k.zone_id=v.zone_id) visits, (SELECT lp_clicks FROM opt.v_zone_click k WHERE k.campaign_id=v.campaign_id AND k.zone_id=v.zone_id) lp_clicks, msgs leads, quals, sales, kill_rule FROM opt.v_zone v WHERE campaign_id=:'c' ORDER BY spend DESC LIMIT 50;" | q -q -v c="${2:?кампания}";;
   holdout) q -q -c "SELECT * FROM opt.v_holdout ORDER BY 1,2";;
   rollback) printf '%s\n' "SELECT opt.rollback_run(:'r'::bigint) AS откатываю;" "SELECT * FROM opt.rollback_status(:'r'::bigint);" | q -q -v r="${2:?номер расчёта, см. runs}";;
   resume) echo "SELECT opt.request_resume(:'c');" | q -qAt -v c="${2:?кампания}"; echo "возобновлю в ближайшие 10 минут";;

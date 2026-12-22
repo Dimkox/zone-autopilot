@@ -27,6 +27,13 @@ const day = n => new Date(Date.now() + 3 * 3600e3 - n * 864e5).toISOString().sli
     await set({ zones: { '5:abc': { enabled: true, coeff: 100 } }, spend: { '5:abc': { [now.slice(0, 10)]: 1 } }, conversions: [row(1, 'lead'), row(2, 'reg')] });
     let p = pf(); eq('preflight: всё готово', p.status, 0); console.log(p.stdout.replace(/^/gm, '    '));
     await set({ editable: false, conversions: [row(1, 'lead'), row(2, 'deposit_x')] }); p = pf(); eq('preflight ловит автоправила и незнакомый статус', [p.status, /автоправила/.test(p.stdout), /deposit_x/.test(p.stdout)], [1, true, true]); await set({ editable: true, conversions: [] });
+    // клики ленда и потолок ставки
+    { const pfm = m => spawnSync(process.execPath, [path.join(root, 'scripts/preflight.js')], { env: { ...env, MAX_CPM: m }, encoding: 'utf8' }).stdout, d0 = now.slice(0, 10);
+      await set({ conversions: [row(1, 'lead')], visits: { [d0]: { '5:abc': [40, 0] } } }); eq('preflight: кнопка ведёт мимо Keitaro', /мимо Keitaro/.test(pfm('')), true);
+      await set({ visits: { [d0]: { '5:abc': [40, 3] } } }); eq('preflight: клики ленда видны', /визитов из зон 40, кликов с ленда 3/.test(pfm('')), true);
+      await set({ noVisits: true }); const o = pfm(''); eq('preflight: нет отчёта по ленду, запуску не мешает', [/ответ 422/.test(o), /Можно запускать/.test(o)], [true, true]); await set({ noVisits: false });
+      eq('preflight: потолок ниже ставки', /ниже нынешней ставки/.test(pfm('1')), true); eq('preflight: потолок и лимит на месте', /до 4, дневной лимит 5000/.test(pfm('4')), true);
+      await set({ dayLimit: null }); eq('preflight: потолок без дневного лимита', /дневного лимита в кабинете нет/.test(pfm('4')), true); await set({ dayLimit: 5000, conversions: [] }); }
     // помощники первого запуска: chat-id.js, diag.js и поведение проверки при сбоях Telegram и токена
     const js = (f, e = {}) => spawnSync(process.execPath, [path.join(root, 'scripts', f)], { env: { ...env, ...e }, encoding: 'utf8' }), clean = x => !secrets.some(s => (x.stdout + x.stderr).includes(s));
     p = js('chat-id.js'); eq('chat-id: боту никто не писал', [p.status, /напишите боту/i.test(p.stdout)], [1, true]);

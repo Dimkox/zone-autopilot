@@ -1,0 +1,129 @@
+-- зона с отчётом Keitaro: день, расход, визиты, клики ленда (показы = расход/1.5*1000)
+CREATE FUNCTION t.vis(c text, z text, d int, v bigint, k bigint) RETURNS void LANGUAGE sql AS $$ INSERT INTO opt.zone_visit(campaign_id,zone_id,stat_date,visits,lp_clicks) VALUES (c,z,current_date-d,v,k) ON CONFLICT (campaign_id,zone_id,stat_date) DO UPDATE SET visits=excluded.visits, lp_clicks=excluded.lp_clicks $$;
+-- фон: 8 дней по $10, 16 лидов, 6300 визитов, 200 кликов
+CREATE FUNCTION t.bgv(c text) RETURNS void LANGUAGE sql AS $$ SELECT t.bg(c); SELECT t.vis(c,'999:bg',g,6300,200) FROM generate_series(1,8) g; $$;
+CREATE FUNCTION t.clk(c text) RETURNS text LANGUAGE sql AS $$ SELECT coalesce(string_agg(zone_id||':'||rule,',' ORDER BY zone_id),'') FROM opt.click_kills(c) $$;
+CREATE FUNCTION t.today(c text, sp float8, leads int) RETURNS void LANGUAGE plpgsql AS $$ BEGIN
+  DELETE FROM opt.zone_spend WHERE campaign_id=c AND stat_date=current_date; DELETE FROM opt.click WHERE campaign_id=c AND clicked_at>=current_date;
+  INSERT INTO opt.zone_spend(campaign_id,zone_id,stat_date,impressions,spend) VALUES (c,'999:bg',current_date,sp*600,sp);
+  INSERT INTO opt.click SELECT c||'/t/'||g,c,'999:bg',current_date+interval '1 second' FROM generate_series(1,leads) g; INSERT INTO opt.event(subid,type,happened_at) SELECT c||'/t/'||g,'message',now() FROM generate_series(1,leads) g;
+  -- оба источника «загружены» одновременно, проверка ещё не проходила
+  UPDATE opt.campaign_cfg SET spend_loaded_at=now(), events_loaded_at=now()+interval '10 minutes', pace_checked_at=NULL WHERE campaign_id=c; END $$;
+
+-- макросы вместо зоны
+SELECT t.eq('макрос не зона: '||z, opt.clean_zone(z), w) FROM (VALUES ('{zone_id}',''),('%7Bzone_id%7D',''),('[zone]',''),('%zone%',''),('${zone}',''),(NULL,''),('12%3Aab','12:ab'),('5020729','5020729'),('05020729','05020729'),('[123]','[123]')) v(z,w);
+SELECT t.camp('1'); SELECT opt.ingest('m1','1','{zone_id}',now(),'lead','m1',now()); SELECT t.eq('лид с макросом считается лидом без зоны', (SELECT zone_id FROM opt.click WHERE subid='m1'), '');
+
+-- загрузка отчёта
+SELECT t.eq('строки сложены, мусор в bots не мешает', opt.load_visits('1',current_date-1,'{"rows":[{"z":"1%3Aa","clicks":100,"lp_clicks":5,"bots":3},{"z":"1:a","clicks":"50","lp_clicks":"1","bots":null},{"z":"{zone_id}","clicks":7,"lp_clicks":0}],"total":3}','z'), 2);
+SELECT t.eq('сумма', (SELECT visits||'/'||lp_clicks||'/'||bots FROM opt.zone_visit WHERE campaign_id='1' AND zone_id='1:a'), '150/6/3'), t.eq('макрос в пустой зоне', (SELECT visits FROM opt.zone_visit WHERE campaign_id='1' AND zone_id=''), 7::bigint);
+SELECT t.eq('повтор заменяет', opt.load_visits('1',current_date-1,'{"rows":[{"z":"1:a","clicks":10,"lp_clicks":1}]}','z'), 1), t.eq('ошибка не стирает', opt.load_visits('1',current_date-1,'{"error":"no metric"}','z')+opt.load_visits('1',current_date-1,NULL,'z')+opt.load_visits('1',current_date-1,'{"rows":[{"z":"1:a","clicks":10}]}','z'), 0);
+SELECT t.eq('данные целы', (SELECT sum(visits) FROM opt.zone_visit WHERE campaign_id='1'), 10::numeric), t.eq('одно предупреждение', (SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'visits:1:%'), 1::bigint);
+SELECT opt.load_visits('1',current_date-2,'{"rows":[]}','z'); SELECT t.eq('пустой день отмечен', (SELECT count(*) FROM opt.zone_visit WHERE stat_date=current_date-2 AND campaign_id='1'), 1::bigint);
+
+SELECT t.eq('обрезанный отчёт отвергнут', opt.load_visits('1',current_date-3,'{"rows":[{"z":"1:a","clicks":10,"lp_clicks":1}],"total":2}','z'), 0), t.eq('и день не отмечен', (SELECT count(*) FROM opt.zone_visit WHERE campaign_id='1' AND stat_date=current_date-3), 0::bigint);
+SELECT t.eq('чужая кампания и чужой источник не наши', opt.load_visits('1',current_date-1,'{"rows":[{"z":"1:a","c":"1","clicks":10,"lp_clicks":1},{"z":"1:b","c":"2","clicks":10,"lp_clicks":1},{"z":"fb_ad","c":"","clicks":9,"lp_clicks":1},{"z":"1:n","c":"","clicks":4,"lp_clicks":0}],"total":4}','z','c'), 2);
+SELECT t.camp('1b'); SELECT t.eq('кампаний две: без ID не угадываем', opt.load_visits('1',current_date-1,'{"rows":[{"z":"1:a","c":"1","clicks":10,"lp_clicks":1},{"z":"1:n","c":"{campaign}","clicks":4,"lp_clicks":0}],"total":2}','z','c'), 1);
+
+-- отсев по кликам
+SELECT t.camp('2'); SELECT t.bgv('2');
+SELECT t.zone('2','1:dead',1,0.6), t.vis('2','1:dead',1,390,0), t.zone('2','1:early',1,0.25), t.vis('2','1:early',1,160,0), t.zone('2','1:live',1,0.9), t.vis('2','1:live',1,580,14),
+       t.zone('2','1:lead',1,2.0,1), t.vis('2','1:lead',1,1300,1), t.zone('2','1:ghost',1,0.9), t.vis('2','1:ghost',1,2,0), t.zone('2','1:some',1,0.9), t.vis('2','1:some',1,120,0);
+SELECT t.eq('клики годятся', (SELECT usable AND seen FROM opt.click_basis('2')), true);
+SELECT t.eq('мёртвая и невидимая; рано, живая, с лидом и полувидимая целы', t.clk('2'), '1:dead:click_cost,1:ghost:no_visits');
+SELECT opt.decide('2'); SELECT t.eq('решение', t.act('2','1:dead'), 'kill:click_cost'), t.eq('с лидом решают лиды', t.act('2','1:lead'), NULL::text);
+-- бот перехода мимо Keitaro: клики нулевые у всех, отсев обязан молчать
+SELECT t.camp('3'); SELECT t.bgv('3'); UPDATE opt.zone_visit SET lp_clicks=0 WHERE campaign_id='3'; SELECT t.zone('3','1:z',1,2), t.vis('3','1:z',1,1300,0);
+SELECT t.eq('клики не считаются: никого не режем', t.clk('3'), ''), t.eq('и прямо об этом говорим', (SELECT usable FROM opt.click_basis('3')), false);
+UPDATE opt.zone_visit SET lp_clicks=10 WHERE campaign_id='3' AND zone_id='999:bg'; SELECT t.eq('кликов меньше, чем лидов: не верим', (SELECT usable FROM opt.click_basis('3')), false);
+-- мусорная зона накрутила клики: честная не должна пострадать
+SELECT t.camp('4'); SELECT t.bgv('4'); SELECT t.zone('4','5:honest',2,1.2), t.vis('4','5:honest',2,790,12); SELECT opt.click_kills('4');
+CREATE TEMP TABLE before AS SELECT target_click FROM opt.click_basis('4'); SELECT t.zone('4','5:bots',2,0.5), t.vis('4','5:bots',2,330,300) ; SELECT t.vis('4','5:bots',g,330,320), t.zone('4','5:bots',g,0.5) FROM generate_series(3,8) g;
+SELECT t.eq('накрутка не сдвигает цель клика', (SELECT target_click FROM opt.click_basis('4')), (SELECT target_click FROM before)), t.eq('честная зона цела', t.clk('4'), '');
+-- нет отчёта Keitaro: всё как раньше
+SELECT t.camp('5'); SELECT t.bg('5'); SELECT t.zone('5','1:z',1,2); SELECT t.eq('без отчёта отсева нет', t.clk('5'), ''), t.eq('и здоровье не страдает', (opt.health('5')->>'healthy')::boolean, true);
+-- день без отчёта не попадает в расход теста
+SELECT t.camp('6'); SELECT t.bgv('6'); SELECT t.zone('6','1:z',9,5), t.zone('6','1:z',1,0.2), t.vis('6','1:z',1,130,0); SELECT t.eq('расход и клики из одних дней', (SELECT spend FROM opt.v_zone_click WHERE campaign_id='6' AND zone_id='1:z'), 0.2::float8), t.eq('рано', t.clk('6'), '');
+-- отсеяли по кликам, а лид пришёл
+SELECT t.camp('7'); SELECT t.bgv('7'); SELECT t.zone('7','1:z',2,0.6,1); INSERT INTO opt.zone_state(campaign_id,zone_id,state,kill_rule,kill_p,since) VALUES ('7','1:z','killed','click_cost',.03,now()-interval '1 day'); SELECT opt.decide('7'); SELECT t.eq('возврат', t.act('7','1:z'), 'restore:late_lead');
+
+-- трекер не видит визитов
+SELECT t.camp('8'); SELECT t.bgv('8'); SELECT t.zone('8',g||':z',1,1), t.vis('8',g||':z',1,0,0) FROM generate_series(1,6) g;
+SELECT t.eq('лиды с зонами есть: решаем по ним', (opt.health('8')->>'healthy')::boolean, true), t.eq('но зоны как призраков не режем', t.clk('8'), '');
+DELETE FROM opt.click WHERE campaign_id='8' AND clicked_at>=current_date-3; SELECT t.eq('лидов нет, визитов нет: разметка сломана', (opt.health('8')->>'visible')::boolean, false);
+-- итог кампании против суммы зон
+SELECT t.camp('9'); SELECT t.bg('9'); SELECT t.eq('итоги: число и объект', opt.load_totals('9',jsonb_build_object('items',jsonb_build_array(jsonb_build_object('datetime',current_date-1,'advspent',14),jsonb_build_object('datetime',(current_date-2)||'T00:00:00','advspent','{"current":"12.5"}'::jsonb),jsonb_build_object('datetime',current_date-3,'advspent',900),jsonb_build_object('datetime',current_date-4,'advspent',null)))), 3);
+SELECT t.eq('берём полный разрез, но не чужую валюту', (SELECT string_agg(spend::text,',' ORDER BY stat_date DESC) FROM opt.v_day_spend WHERE campaign_id='9' AND stat_date>=current_date-4), '14,12.5,10,10');
+SELECT t.eq('потолок считается по полному расходу', (SELECT round(spend::numeric,1) FROM opt.v_campaign_status WHERE campaign_id='9'), 86.5), t.eq('мусор не роняет', opt.load_totals('9','{"message":"no"}')+opt.load_totals('9',NULL), 0);
+
+-- темп трат: сам критерий. 8 дней по $100, 144 лида в день: 9 в час днём (8-24 ч), ночью 0. Лид $0.69, предел $1.39
+CREATE FUNCTION t.hist(c text) RETURNS void LANGUAGE sql AS $$ SELECT t.camp(c); INSERT INTO opt.zone_spend(campaign_id,zone_id,stat_date,impressions,spend) SELECT c,'9:h',current_date-g,60000,100 FROM generate_series(1,8) g;
+  INSERT INTO opt.click SELECT c||'/h/'||g||'/'||n,c,'9:h',current_date-g+interval '8 hours'+n*interval '6 min 40 s' FROM generate_series(1,8) g, generate_series(0,143) n; INSERT INTO opt.event(subid,type,happened_at) SELECT subid,'message',clicked_at FROM opt.click WHERE campaign_id=c $$;
+-- сегодня: лиды до часа b как обычно, расход ровный $100/24 в час; проверка в час h
+CREATE FUNCTION t.pt(c text, b float8, h float8) RETURNS text LANGUAGE plpgsql AS $$ DECLARE x record; BEGIN
+  DELETE FROM opt.click WHERE campaign_id=c AND clicked_at >= current_date; DELETE FROM opt.spend_point WHERE campaign_id=c;
+  INSERT INTO opt.click SELECT c||'/n/'||b||'/'||h||'/'||n,c,'9:h',current_date+interval '8 hours'+n*interval '6 min 40 s' FROM generate_series(0,143) n WHERE 8+n/9.0 < least(b,h);
+  INSERT INTO opt.event(subid,type,happened_at) SELECT subid,'message',clicked_at FROM opt.click WHERE campaign_id=c AND clicked_at >= current_date;
+  INSERT INTO opt.spend_point SELECT c, current_date+g*interval '1 hour', 100.0/24*g FROM generate_series(1,24) g WHERE g <= h;
+  SELECT * INTO x FROM opt.pace_test(c, current_date, current_date+h*interval '1 hour', 100.0/24*h); RETURN x.bad||':'||x.n; END $$;
+SELECT t.hist('19'); SELECT t.eq('обычный день: '||h||' ч', left(t.pt('19',24,h),5), 'false') FROM generate_series(1,24) h;
+SELECT t.eq('ночью лидов не бывает и обычно: не поломка', t.pt('19',0,8), 'false:0'), t.eq('поломка с утра: к 10 часам ясно', t.pt('19',0,10), 'true:0');
+SELECT t.eq('сломалось в 14: в 15 рано', left(t.pt('19',14,15),5), 'false'); SELECT t.eq('в 17 ясно, хотя утром лиды были', t.pt('19',14,17), 'true:0');
+SELECT t.camp('18'); SELECT t.eq('истории нет: $20 без лидов терпим', t.pt('18',0,4.8), 'false:0'); SELECT t.eq('$30 уже нет', t.pt('18',0,7.2), 'true:0');
+-- контроль целиком: обычное число лидов подменено большим, чтобы проверки не зависели от времени запуска
+CREATE TEMP TABLE def AS SELECT pg_get_functiondef('opt.usual_leads'::regproc) AS d;
+CREATE OR REPLACE FUNCTION opt.usual_leads(p_campaign text, p_day date, a timestamptz, b timestamptz) RETURNS float8 LANGUAGE sql STABLE AS 'SELECT 1e6::float8';
+SELECT t.camp('20'); SELECT t.bg('20'); SELECT t.today('20',5,0); SELECT t.eq('$5 без лидов: рано', opt.pace_guard('20'), NULL::text);
+SELECT t.today('20',7,0); SELECT t.eq('$7 без лидов: стоп', opt.pace_guard('20'), 'pause'); SELECT t.eq('решение в очереди', (SELECT rule||status FROM opt.decision WHERE campaign_id='20'), 'tracking_todayqueued');
+SELECT t.eq('в чат ушло обещание пробного запуска', (SELECT body LIKE '%лиды пропали%пробный запуск.' FROM opt.outbox WHERE dedupe_key LIKE 'pace:20:%'), true), t.eq('на тех же данных второй раз не считаем', opt.pace_guard('20'), NULL::text);
+SELECT t.camp('21'); SELECT t.bg('21'); SELECT t.today('21',12,5); SELECT t.eq('лиды дорогие, но идут: не поломка', opt.pace_guard('21'), NULL::text);
+SELECT t.today('21',7,0); UPDATE opt.campaign_cfg SET events_loaded_at=now()-interval '3 hours' WHERE campaign_id='21'; SELECT t.eq('данные старые: не судим', opt.pace_guard('21'), NULL::text);
+SELECT t.camp('22','shadow'); SELECT t.bg('22'); SELECT t.today('22',9,0); SELECT opt.pace_guard('22'); SELECT t.today('22',9,0); SELECT opt.pace_guard('22'); SELECT t.eq('shadow: одна запись в день', (SELECT count(*)||max(status) FROM opt.decision WHERE campaign_id='22'), '1shadow');
+SELECT t.camp('23'); SELECT t.bg('23'); SELECT t.today('23',9,0); INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,status) VALUES('23','campaign','23','resume','manual','applied'); SELECT t.eq('человек запустил сам: не спорим', opt.pace_guard('23'), NULL::text);
+-- лиды дошли
+UPDATE opt.decision SET status='applied' WHERE campaign_id='20'; UPDATE opt.campaign_cfg SET paused_at=greatest(current_date::timestamptz,now()-interval '30 min'), paused_rule='tracking_today', pace_checked_at=NULL WHERE campaign_id='20'; SELECT t.eq('тишина: стоим', opt.pace_guard('20'), NULL::text);
+SELECT t.today('20',7,9); SELECT t.eq('лиды дошли: запуск', opt.pace_guard('20'), 'leads_back');
+-- наутро
+CREATE FUNCTION t.stopped(c text, rule text) RETURNS void LANGUAGE sql AS $$ SELECT t.camp(c); SELECT t.bg(c); UPDATE opt.click SET clicked_at=clicked_at-interval '1 day' WHERE campaign_id=c AND clicked_at>=current_date-1;
+  UPDATE opt.campaign_cfg SET paused_at=current_date-interval '3 hours', paused_rule=rule, spend_loaded_at=now(), events_loaded_at=now(), pace_checked_at=NULL WHERE campaign_id=c $$;
+CREATE FUNCTION t.morning(r text) RETURNS text LANGUAGE sql AS $$ SELECT CASE WHEN extract(hour FROM now()) >= 10 THEN r END $$;
+SELECT t.stopped('24','tracking_today'); SELECT t.eq('наутро с 10 часов один пробный запуск', opt.pace_guard('24'), t.morning('probe'));
+SELECT t.stopped('25','tracking_today'); INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,status,created_at) VALUES('25','campaign','25','resume','probe','applied',now()-interval '1 day'); SELECT t.eq('второго подряд нет: ждём человека', opt.pace_guard('25'), NULL::text);
+SELECT t.stopped('26','cac_ceiling'); SELECT t.eq('чужую остановку не трогаем', opt.pace_guard('26'), NULL::text);
+SELECT opt.watchdog(); SELECT t.eq('сторож вызывает контроль трат', (SELECT count(*) FROM opt.campaign_cfg WHERE campaign_id IN ('1','2') AND pace_checked_at IS NULL), 0::bigint);
+SELECT d FROM def \gexec
+
+-- подъём ставки: тратим $10 из $50, лид $0.63 при цели $0.69
+CREATE FUNCTION t.rc(c text, lim float8 DEFAULT 50, top float8 DEFAULT 4) RETURNS void LANGUAGE sql AS $$ SELECT t.camp(c); SELECT t.zone(c,'999:bg',g,10,25,6) FROM generate_series(1,8) g; UPDATE opt.campaign_cfg SET max_cpm=top, day_limit=lim, bid_since=current_date-9 WHERE campaign_id=c $$;
+CREATE FUNCTION t.bid(c text) RETURNS text LANGUAGE sql AS $$ SELECT rule||':'||old_weight||'→'||new_weight FROM opt.decision WHERE campaign_id=c AND action='bid' AND status IN ('queued','shadow') ORDER BY id DESC LIMIT 1 $$;
+SELECT t.rc('30'); SELECT opt.ramp('30'); SELECT t.eq('шаг 25%', t.bid('30'), 'ramp:1.5→1.875');
+SELECT t.rc('31',50,NULL); SELECT opt.ramp('31'); SELECT t.eq('нет MAX_CPM: не поднимаем', t.bid('31'), NULL::text);
+SELECT t.rc('32',NULL); SELECT opt.ramp('32'); SELECT t.eq('лимит неизвестен: не поднимаем', t.bid('32'), NULL::text);
+SELECT t.rc('33',12); SELECT opt.ramp('33'); SELECT t.eq('бюджет и так тратится', t.bid('33'), NULL::text);
+SELECT t.rc('34',50,1.6); SELECT opt.ramp('34'); SELECT t.eq('не выше потолка', t.bid('34'), 'ramp:1.5→1.6');
+SELECT t.camp('35'); SELECT t.bg('35'); UPDATE opt.campaign_cfg SET max_cpm=4, day_limit=50, bid_since=current_date-9 WHERE campaign_id='35'; SELECT opt.ramp('35'); SELECT t.eq('запас до цели 10%: шаг не больше', t.bid('35'), 'ramp:1.5→1.656');
+SELECT t.rc('36'); UPDATE opt.zone_spend SET bids=impressions*5/4 WHERE campaign_id='36'; SELECT opt.ramp('36'); SELECT t.eq('win-rate 80%: дело не в ставке', t.bid('36'), NULL::text);
+SELECT t.rc('37'); UPDATE opt.campaign_cfg SET bid_since=current_date-2 WHERE campaign_id='37'; SELECT opt.ramp('37'); SELECT t.eq('ставке один полный день: ждём', t.bid('37'), NULL::text);
+SELECT t.rc('38'); SELECT t.zone('38','999:bg',g,150) FROM generate_series(9,10) g; UPDATE opt.campaign_cfg SET quality_through=current_date-1 WHERE campaign_id='38'; SELECT opt.ramp('38'); SELECT t.eq('лиды дешёвые, но продаж нет: не поднимаем', t.bid('38'), NULL::text);
+-- запись: подтверждение и сбой
+SELECT t.eq('вызов', (SELECT method||path||(body->>'cost') FROM opt.claim_calls() WHERE path LIKE '/campaigns/30/%'), 'PUT/campaigns/30/cost_update1.875');
+SELECT id AS b FROM opt.decision WHERE campaign_id='30' AND action='bid' \gset
+SELECT t.eq('в кабинете прежняя ставка: не применено', left(opt.finish_decision(:b,ARRAY[204],'{"cost":1.5,"is_running":true}'),5), 'retry'); SELECT t.eq('база помнит прежнюю', (SELECT base_cpm FROM opt.campaign_cfg WHERE campaign_id='30'), 1.5::float8);
+UPDATE opt.decision SET status='sending' WHERE id=:b; SELECT t.eq('подтверждено', opt.finish_decision(:b,ARRAY[204],'{"cost":"1.875"}'), 'applied'); SELECT t.eq('ставка и дата', (SELECT base_cpm||':'||(bid_since=current_date) FROM opt.campaign_cfg WHERE campaign_id='30'), '1.875:true');
+-- откат шага
+CREATE FUNCTION t.after(c text, imps bigint, sp float8, leads int) RETURNS void LANGUAGE sql AS $$
+  UPDATE opt.campaign_cfg SET base_cpm=1.875, bid_since=current_date-3 WHERE campaign_id=c; INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,old_weight,new_weight,status,applied_at) VALUES (c,'campaign','bid','bid','ramp',1.5,1.875,'applied',now()-interval '3 days');
+  DELETE FROM opt.click WHERE campaign_id=c AND clicked_at>=current_date-2; UPDATE opt.zone_spend SET impressions=imps, spend=sp WHERE campaign_id=c AND stat_date>=current_date-2;
+  INSERT INTO opt.click SELECT c||'/a/'||d||'/'||g,c,'999:bg',current_date-d+interval '5 hours' FROM generate_series(1,2) d, generate_series(1,leads) g; INSERT INTO opt.event(subid,type,happened_at) SELECT c||'/a/'||d||'/'||g,'message',now() FROM generate_series(1,2) d, generate_series(1,leads) g $$;
+SELECT t.rc('40'); SELECT t.after('40',9000,17,35); SELECT opt.ramp('40'); SELECT t.eq('помогло: следующий шаг', left(t.bid('40'),11), 'ramp:1.875→');
+SELECT t.rc('41'); SELECT t.after('41',9000,17,14); SELECT opt.ramp('41'); SELECT t.eq('лид подорожал: назад', t.bid('41'), 'ramp_back:1.875→1.5');
+SELECT t.rc('42'); SELECT t.after('42',6700,12.5,25); SELECT opt.ramp('42'); SELECT t.eq('показов не прибавилось: назад', t.bid('42'), 'ramp_back:1.875→1.5'), t.eq('и две недели тишины', (SELECT ramp_hold FROM opt.campaign_cfg WHERE campaign_id='42'), current_date+14);
+SELECT t.rc('43'); SELECT t.after('43',9000,17,14); UPDATE opt.campaign_cfg SET base_cpm=2.5 WHERE campaign_id='43'; SELECT opt.ramp('43'); SELECT t.eq('ставку сменил человек: его не откатываем, но и не поднимаем при дорогом лиде', t.bid('43'), NULL::text);
+SELECT t.rc('44'); SELECT t.after('44',9000,17,35); UPDATE opt.campaign_cfg SET max_cpm=1.7 WHERE campaign_id='44'; SELECT opt.ramp('44'); SELECT t.eq('потолок снизили: опускаем', t.bid('44'), 'cap:1.875→1.7');
+-- ставка и остановка не мешают друг другу
+SELECT t.rc('45'); SELECT opt.ramp('45'); INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule) VALUES ('45','campaign','45','pause','cac_ceiling'); SELECT t.eq('пауза не ждёт ставку', (SELECT count(*) FROM opt.decision WHERE campaign_id='45' AND status='queued'), 2::bigint);
+UPDATE opt.campaign_cfg SET breaker_until=now()+interval '1 hour' WHERE campaign_id='45'; SELECT t.eq('под предохранителем уходит только пауза', (SELECT string_agg(path,',') FROM opt.claim_calls() WHERE path LIKE '%/45/%' OR body->'ids'='[45]'), '/campaigns/batch/status');
+SELECT opt.sync_config('{"campaign_ids":"30","max_cpm":""}'); SELECT t.eq('MAX_CPM пуст: выключено', (SELECT max_cpm FROM opt.campaign_cfg WHERE campaign_id='30'), NULL::float8);
+-- отчёт
+SELECT t.camp('50'); SELECT t.bgv('50'); SELECT t.zone('50','1:ghost',1,6), t.vis('50','1:ghost',1,0,0); SELECT opt.load_totals('50',jsonb_build_object('items',jsonb_build_array(jsonb_build_object('datetime',current_date-1,'advspent',20)))); SELECT opt.daily_run('50');
+SELECT t.eq('отчёт: '||w, (SELECT body LIKE '%'||w||'%' FROM opt.outbox WHERE dedupe_key LIKE 'run:50:%'), true) FROM unnest(ARRAY['Лендинг: CTR 3.2','клик $0.05','не видит визитов на $6.00','неполный: $16.00 из $20.00']) w;

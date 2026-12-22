@@ -1,0 +1,10 @@
+-- 5 000 зон за 14 дней сразу после загрузки, пока статистики планировщика нет. Зависание здесь = зависание первого расчёта на сервере.
+ALTER TABLE opt.zone_spend SET (autovacuum_enabled=off); ALTER TABLE opt.zone_visit SET (autovacuum_enabled=off); ALTER TABLE opt.click SET (autovacuum_enabled=off); ALTER TABLE opt.event SET (autovacuum_enabled=off);
+SELECT t.camp('1');
+INSERT INTO opt.zone_spend(campaign_id,zone_id,stat_date,impressions,spend) SELECT '1',(z%50)||':z'||z,current_date-d,(8000/(1+z%100))::int,12.0/(1+z%100) FROM generate_series(1,5000) z, generate_series(1,14) d;
+INSERT INTO opt.zone_visit(campaign_id,zone_id,stat_date,visits,lp_clicks) SELECT campaign_id,zone_id,stat_date,impressions*0.6,impressions*0.02 FROM opt.zone_spend;
+INSERT INTO opt.click SELECT 's'||g,'1',(g%50)||':z'||g%5000,current_date-1-(g%14)+interval '9 hours' FROM generate_series(1,12000) g; INSERT INTO opt.event(subid,type,happened_at) SELECT 's'||g,'message',now() FROM generate_series(1,12000) g;
+SET statement_timeout='30s';
+SELECT opt.daily_run('1') IS NOT NULL AS done \gset
+SELECT t.eq('расчёт на 5 000 зон за 30 секунд', :'done'::boolean, true), t.eq('и решения есть', (SELECT count(*) > 0 FROM opt.decision WHERE action='kill'), true);
+SELECT t.eq('все функции по зонам защищены от вложенных циклов', (SELECT coalesce(string_agg(proname,','),'') FROM pg_proc WHERE pronamespace='opt'::regnamespace AND (prosrc ~ 'v_zone' OR proname IN ('daily_run','run_all','ramp','pace_guard','watchdog')) AND NOT coalesce(proconfig @> ARRAY['enable_nestloop=off'],false)), '');

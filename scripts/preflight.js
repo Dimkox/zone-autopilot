@@ -13,6 +13,11 @@ const msk = n => new Date(Date.now() + 3 * 36e5 - n * 864e5).toISOString().slice
     say('ок', `YouTarget: кампания ${id}, оплата ${c.b.payment_model}, ставка ${c.b.cost}, ${c.b.is_running ? 'работает' : 'остановлена'}`);
     if (c.b.optimization_type) say('НЕТ', `кампания ${id}: выключите оптимизацию YouTarget (${c.b.optimization_type})`);
     const r = +c.b.cost / +E.BASE_CPM; if (!(r >= 0.2 && r <= 5)) say('НЕТ', `кампания ${id}: ставка ${c.b.cost} не похожа на BASE_CPM=${E.BASE_CPM}. Поставьте в .env ставку в долларах`);
+    if (E.MAX_CPM) {
+      if (!(+E.MAX_CPM >= +c.b.cost)) say('НЕТ', `кампания ${id}: MAX_CPM=${E.MAX_CPM} ниже нынешней ставки ${c.b.cost}. Поднимите потолок или оставьте его пустым`);
+      const l = await call(`${E.YOUTARGET_API_URL}/campaigns/${id}/limits`, yt), d = +l.b?.limit_money_day;
+      say(d > 0 ? 'ок' : '!', d > 0 ? `ставку поднимаю сам до ${E.MAX_CPM}, дневной лимит ${d}` : `кампания ${id}: MAX_CPM задан, но дневного лимита в кабинете нет (ответ ${l.s}). Без него ставку не поднимаю`);
+    }
     if (/smart/i.test(c.b.payment_model || '')) say('!', `кампания ${id}: SMART CPM, коэффициент ограничит максимум ставки, а не саму ставку`);
     const z = await call(`${E.YOUTARGET_API_URL}/selective_coeffs?campaign_id=${id}&date_from=${msk(29)}&date_to=${msk(0)}&currency_num=840&per_page=100&page=1`, yt);
     if (z.s !== 200 || !Array.isArray(z.b?.items)) return say('НЕТ', `YouTarget: список зон, ответ ${z.s}`);
@@ -22,6 +27,12 @@ const msk = n => new Date(Date.now() + 3 * 36e5 - n * 864e5).toISOString().slice
   });
   await safe('Keitaro', async () => {
     const zp = E.KEITARO_ZONE_PARAM || 'sub_id_1', cp = E.KEITARO_CAMPAIGN_PARAM || 'sub_id_2';
+    const v = await call(`${E.KEITARO_URL.replace(/\/+$/, '')}/admin_api/v1/report/build`, { method: 'POST', headers: { 'Api-Key': E.KEITARO_API_KEY, 'content-type': 'application/json' },
+      body: JSON.stringify({ range: { from: msk(7), to: msk(0), timezone: 'Europe/Moscow' }, metrics: ['clicks', 'lp_clicks', 'bots'], grouping: [zp, cp], sort: [{ name: 'clicks', order: 'DESC' }], limit: 1000, offset: 0 }) });
+    const vr = (Array.isArray(v.b?.rows) ? v.b.rows : []).filter(r => /^\d+(:|%3A)/i.test(r[zp] || '')), sum = f => vr.reduce((a, r) => a + +(r[f] || 0), 0);
+    if (v.s !== 200 || !Array.isArray(v.b?.rows)) say('!', `Keitaro: отчёт по кликам ленда, ответ ${v.s}. Запуску не мешает, но мусорные зоны будут отсеиваться медленнее`);
+    else if (!vr.length) say('!', 'Keitaro: визитов из зон YouTarget за 7 дней нет');
+    else say(sum('lp_clicks') ? 'ок' : '!', `Keitaro: визитов из зон ${sum('clicks')}, кликов с ленда ${sum('lp_clicks')}${sum('lp_clicks') ? '' : '. Кнопка ведёт в бота мимо Keitaro: проверьте, что в ней {offer}'}`);
     const k = await call(`${E.KEITARO_URL.replace(/\/+$/, '')}/admin_api/v1/conversions/log`, { method: 'POST', headers: { 'Api-Key': E.KEITARO_API_KEY, 'content-type': 'application/json' },
       body: JSON.stringify({ range: { from: msk(30), to: msk(0), timezone: 'Europe/Moscow' }, columns: ['conversion_id', 'sub_id', 'status', 'click_datetime', 'postback_datetime', 'revenue', zp, cp], sort: [{ name: 'postback_datetime', order: 'DESC' }], limit: 500, offset: 0 }) });
     const rows = k.b?.rows ?? k.b; if (k.s !== 200 || !Array.isArray(rows)) return say('НЕТ', `Keitaro: журнал конверсий, ответ ${k.s} ${JSON.stringify(k.b || '').slice(0, 200)}`);

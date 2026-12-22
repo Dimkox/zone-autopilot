@@ -42,7 +42,7 @@
         "operation": "executeQuery",
         "query": "SELECT opt.sync_config($1::jsonb) AS campaigns",
         "options": {
-          "queryReplacement": "={{ [JSON.stringify({campaign_ids: $env.YOUTARGET_CAMPAIGN_IDS, mode: $env.OPTIMIZER_MODE, target_lead: $env.TARGET_LEAD, target_qual: $env.TARGET_QUAL, target_cac: $env.TARGET_CAC, max_cac: $env.MAX_CAC, base_cpm: $env.BASE_CPM, holdout_percent: $env.HOLDOUT_PERCENT})] }}"
+          "queryReplacement": "={{ [JSON.stringify({campaign_ids: $env.YOUTARGET_CAMPAIGN_IDS, mode: $env.OPTIMIZER_MODE, target_lead: $env.TARGET_LEAD, target_qual: $env.TARGET_QUAL, target_cac: $env.TARGET_CAC, max_cac: $env.MAX_CAC, base_cpm: $env.BASE_CPM, max_cpm: $env.MAX_CPM, holdout_percent: $env.HOLDOUT_PERCENT})] }}"
         }
       },
       "credentials": {
@@ -167,14 +167,144 @@
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "parameters": {
-        "content": "## Сбор событий\nСтарты диалогов, квалификации, откаты и продажи из журнала конверсий Keitaro. Каждый час перечитываются 30 дней: дубли отбрасывает база, поздние выгрузки не теряются.\nПри ошибке отметка о загрузке не ставится, и решения не принимаются.",
+        "content": "## Сбор событий\nСтарты диалогов, квалификации, откаты и продажи из журнала конверсий Keitaro. Каждый час перечитываются 30 дней: дубли отбрасывает база, поздние выгрузки не теряются.\nПри ошибке отметка о загрузке не ставится, и решения не принимаются.\nЗатем визиты и клики ленда по зонам за прошедшие дни: они необязательны, без них зоны судят только по лидам.",
         "width": 520,
-        "height": 200
+        "height": 240
       },
       "id": "zaCollec-note",
       "position": [
         0,
         40
+      ]
+    },
+    {
+      "name": "Дни для кликов ленда",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT DISTINCT to_char(d, 'YYYY-MM-DD') AS day FROM opt.campaign_cfg c, generate_series(current_date-14, current_date-1, interval '1 day') d WHERE c.network='youtarget' AND opt.eff_mode(c) <> 'off' AND EXISTS (SELECT 1 FROM opt.zone_spend s WHERE s.campaign_id=c.campaign_id AND s.stat_date=d::date) AND (d::date = current_date-1 OR NOT EXISTS (SELECT 1 FROM opt.zone_visit v WHERE v.campaign_id=c.campaign_id AND v.stat_date=d::date AND v.loaded_at >= d::date+1)) ORDER BY 1 DESC",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "zaCollec-days",
+      "position": [
+        1180,
+        300
+      ],
+      "executeOnce": true
+    },
+    {
+      "name": "Есть дни",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ !!$json.day }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "zaCollec-ifdays",
+      "position": [
+        1400,
+        300
+      ]
+    },
+    {
+      "name": "Визиты и клики ленда",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.KEITARO_URL.replace(/\\/+$/, '') }}/admin_api/v1/report/build",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ range: { from: $json.day, to: $json.day, timezone: 'Europe/Moscow' }, metrics: ['clicks', 'lp_clicks', 'bots'], grouping: [$env.KEITARO_ZONE_PARAM || 'sub_id_1', $env.KEITARO_CAMPAIGN_PARAM || 'sub_id_2'], sort: [{ name: 'clicks', order: 'DESC' }], limit: 50000, offset: 0 }) }}",
+        "options": {
+          "timeout": 60000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 300
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "zaKeitaro0000001",
+          "name": "Keitaro Admin API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "id": "zaCollec-visits",
+      "position": [
+        1620,
+        300
+      ],
+      "onError": "continueRegularOutput",
+      "alwaysOutputData": true
+    },
+    {
+      "name": "Записать клики ленда",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT c.campaign_id, opt.load_visits(c.campaign_id, $1::date, $2::jsonb, $3, $4) AS zones FROM opt.campaign_cfg c WHERE c.network='youtarget' AND opt.eff_mode(c) <> 'off'",
+        "options": {
+          "queryReplacement": "={{ [$('Дни для кликов ленда').item.json.day, JSON.stringify($json.body ?? { error: $json.error?.message ?? $json.error ?? 'нет ответа' }), $env.KEITARO_ZONE_PARAM || 'sub_id_1', $env.KEITARO_CAMPAIGN_PARAM || 'sub_id_2'] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "zaCollec-loadv",
+      "position": [
+        1840,
+        300
       ]
     }
   ],
@@ -228,6 +358,50 @@
         [
           {
             "node": "Настройки из .env",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Загрузка завершена": {
+      "main": [
+        [
+          {
+            "node": "Дни для кликов ленда",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Дни для кликов ленда": {
+      "main": [
+        [
+          {
+            "node": "Есть дни",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть дни": {
+      "main": [
+        [
+          {
+            "node": "Визиты и клики ленда",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Визиты и клики ленда": {
+      "main": [
+        [
+          {
+            "node": "Записать клики ленда",
             "type": "main",
             "index": 0
           }
