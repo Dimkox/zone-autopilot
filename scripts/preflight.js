@@ -8,6 +8,7 @@ const msk = n => new Date(Date.now() + 3 * 36e5 - n * 864e5).toISOString().slice
   const yt = { headers: { Authorization: `Token ${E.YOUTARGET_API_TOKEN}` } };
   for (const id of (E.YOUTARGET_CAMPAIGN_IDS || '').split(',').map(x => x.trim()).filter(Boolean)) await safe(`YouTarget ${id}`, async () => {
     const c = await call(`${E.YOUTARGET_API_URL}/campaigns/${id}`, yt);
+    if (c.s === 401) return say('НЕТ', 'YouTarget: токен не принят (401). Выпустите новый: Настройки → Интеграции → API-токены');
     if (c.s !== 200) return say('НЕТ', `YouTarget: кампания ${id}, ответ ${c.s}. Проверьте токен и ID`);
     say('ок', `YouTarget: кампания ${id}, оплата ${c.b.payment_model}, ставка ${c.b.cost}, ${c.b.is_running ? 'работает' : 'остановлена'}`);
     if (c.b.optimization_type) say('НЕТ', `кампания ${id}: выключите оптимизацию YouTarget (${c.b.optimization_type})`);
@@ -33,7 +34,12 @@ const msk = n => new Date(Date.now() + 3 * 36e5 - n * 864e5).toISOString().slice
     const p = (n, f) => rows.filter(r => f(String(r.status).toLowerCase())).length; const regs = new Set(rows.filter(r => /^reg/.test(r.status)).map(r => r.sub_id)), leads = new Set(rows.filter(r => r.status === 'lead').map(r => r.sub_id));
     const lost = [...regs].filter(x => !leads.has(x)).length; if (lost) say('!', `у ${lost} квалификаций нет отдельного лида в Keitaro: выгрузка перезаписывает старт диалога. Автопилот восстановит его сам, но отчёты Keitaro занижены`);
   });
-  if (E.TELEGRAM_BOT_TOKEN) await safe('Telegram', async () => { const c = await call(`${E.TELEGRAM_API_URL}/bot${E.TELEGRAM_BOT_TOKEN}/getChat?chat_id=${encodeURIComponent(E.TELEGRAM_CHAT_ID)}`); say(c.b?.ok ? 'ок' : 'НЕТ', c.b?.ok ? 'Telegram: чат доступен' : `Telegram: ${c.b?.description || c.s}`); });
+  if (E.TELEGRAM_BOT_TOKEN && !E.TELEGRAM_CHAT_ID) say('НЕТ', 'Telegram: TELEGRAM_CHAT_ID пуст. Номер чата покажет make chat-id');
+  else if (E.TELEGRAM_BOT_TOKEN) {
+    let c, err; for (let i = 0; i < 3 && !c; i++) try { c = await call(`${E.TELEGRAM_API_URL}/bot${E.TELEGRAM_BOT_TOKEN}/getChat?chat_id=${encodeURIComponent(E.TELEGRAM_CHAT_ID)}`); } catch (e) { err = e.cause?.code || e.name; }
+    if (!c) say('!', `Telegram: нет связи (${err}), 3 попытки. Запуску не мешает: сообщения копятся в базе и уйдут, когда связь появится`);
+    else say(c.b?.ok ? 'ок' : 'НЕТ', c.b?.ok ? 'Telegram: чат доступен' : `Telegram: ${c.b?.description || c.s}`);
+  }
   else say('!', 'Telegram не настроен: сообщения будут копиться в базе');
   console.log(bad ? `\nНайдено проблем: ${bad}. Исправьте их до запуска.` : `\nМожно запускать${warn ? `, предупреждений: ${warn}` : ''}.`); process.exit(bad ? 1 : 0);
 })();

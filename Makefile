@@ -1,8 +1,10 @@
-.PHONY: init up down status logs off shadow auto test test-e2e secrets
+.PHONY: init up down status logs off shadow auto test test-e2e secrets diag chat-id
 init:      ; @sh scripts/init-env.sh
 up:        ; @sh scripts/up.sh
 down:      ; docker compose down
 status:    ; @sh scripts/ctl.sh status
+diag:      ; @docker compose run --rm -T --no-deps --entrypoint node n8n /project/scripts/diag.js
+chat-id:   ; @docker compose run --rm -T --no-deps --entrypoint node n8n /project/scripts/chat-id.js
 logs:      ; docker compose logs --tail=100 -f n8n
 off:       ; @sh scripts/ctl.sh off
 shadow:    ; @sh scripts/ctl.sh shadow

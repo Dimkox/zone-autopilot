@@ -27,6 +27,16 @@ const day = n => new Date(Date.now() + 3 * 3600e3 - n * 864e5).toISOString().sli
     await set({ zones: { '5:abc': { enabled: true, coeff: 100 } }, spend: { '5:abc': { [now.slice(0, 10)]: 1 } }, conversions: [row(1, 'lead'), row(2, 'reg')] });
     let p = pf(); eq('preflight: всё готово', p.status, 0); console.log(p.stdout.replace(/^/gm, '    '));
     await set({ editable: false, conversions: [row(1, 'lead'), row(2, 'deposit_x')] }); p = pf(); eq('preflight ловит автоправила и незнакомый статус', [p.status, /автоправила/.test(p.stdout), /deposit_x/.test(p.stdout)], [1, true, true]); await set({ editable: true, conversions: [] });
+    // помощники первого запуска: chat-id.js, diag.js и поведение проверки при сбоях Telegram и токена
+    const js = (f, e = {}) => spawnSync(process.execPath, [path.join(root, 'scripts', f)], { env: { ...env, ...e }, encoding: 'utf8' }), clean = x => !secrets.some(s => (x.stdout + x.stderr).includes(s));
+    p = js('chat-id.js'); eq('chat-id: боту никто не писал', [p.status, /напишите боту/i.test(p.stdout)], [1, true]);
+    await set({ updates: [{ message: { chat: { id: 55, first_name: 'Анна' } } }, { my_chat_member: { chat: { id: -77, title: 'Отчёты' } } }] });
+    p = js('chat-id.js'); eq('chat-id: личный чат и группа', [p.status, /TELEGRAM_CHAT_ID=55\b/.test(p.stdout), /TELEGRAM_CHAT_ID=-77\b/.test(p.stdout), clean(p)], [0, true, true, true]);
+    await set({ conversions: [row(1, 'lead')] }); p = js('diag.js'); eq('diag: читает всё и не показывает ключи', [p.status, /YouTarget.*101.*200/.test(p.stdout), /lead.*5:abc.*101/.test(p.stdout), clean(p)], [0, true, true, true]); console.log(p.stdout.replace(/^/gm, '    '));
+    p = js('diag.js', { YOUTARGET_API_TOKEN: 'wrong' }); eq('diag: неверный токен виден', /401/.test(p.stdout), true);
+    p = js('preflight.js', { YOUTARGET_API_TOKEN: 'wrong' }); eq('preflight: 401 с подсказкой', [p.status, /API-токены/.test(p.stdout)], [1, true]);
+    await set({ tgDown: true }); p = pf(); eq('preflight: нет связи с Telegram, запуск не блокируется', [p.status, /Telegram/.test(p.stdout)], [0, true]);
+    await set({ tgDown: false, badChat: true }); p = pf(); eq('preflight: неверный чат блокирует', [p.status, /chat not found/.test(p.stdout)], [1, true]); await set({ badChat: false, conversions: [] });
     const w = path.join(dir, 'n8n/workflows'); fs.mkdirSync(w, { recursive: true }); fs.cpSync(path.join(root, 'n8n/credentials'), path.join(dir, 'n8n/credentials'), { recursive: true });
     for (const f of fs.readdirSync(path.join(root, 'n8n/workflows'))) fs.writeFileSync(path.join(w, f), fs.readFileSync(path.join(root, 'n8n/workflows', f), 'utf8').replace(/("expression": ")[^"]+"/g, '$1* * * * *"'));
     const imp = spawnSync('sh', [path.join(root, 'scripts/n8n-import.sh')], { env: { ...env, PROJECT_ROOT: dir, N8N_BIN: N8N }, encoding: 'utf8', timeout: 240000 }); eq('n8n-import.sh', imp.status, 0); if (imp.status) console.log(imp.stdout.slice(-800), imp.stderr.slice(-1500));

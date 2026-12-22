@@ -1,6 +1,6 @@
 // Имитация YouTarget, Keitaro и Telegram для сквозного теста. Состояние в памяти, управление через /_state и /_set.
 const http = require('http');
-const S = { conversions: [], zones: {}, spend: {}, campaign: { id: 101, cost: 1.5, payment_model: 'cpm', optimization_type: null, is_running: true }, sent: [], writes: [], fail: {}, badAuth: 0, editable: true, scale: 100, wrapRows: true };
+const S = { conversions: [], zones: {}, spend: {}, campaign: { id: 101, cost: 1.5, payment_model: 'cpm', optimization_type: null, is_running: true }, sent: [], writes: [], tgDown: false, badChat: false, updates: [], fail: {}, badAuth: 0, editable: true, scale: 100, wrapRows: true };
 const J = (r, c, b) => { r.writeHead(c, { 'content-type': 'application/json' }); r.end(b === undefined ? '' : JSON.stringify(b)); };
 http.createServer((q, r) => {
   let raw = ''; q.on('data', d => raw += d); q.on('end', () => {
@@ -13,7 +13,11 @@ http.createServer((q, r) => {
       const cols = b.columns; const rows = S.conversions.slice(b.offset, b.offset + b.limit).map(x => Object.fromEntries(cols.map(c => [c, x[c] ?? ''])));
       S.pages = (S.pages || 0) + 1; return J(r, 200, S.wrapRows ? { rows, total: S.conversions.length } : rows);
     }
-    if (p.startsWith('/bot')) { if (!p.startsWith('/bottg-test-token/')) { S.badAuth++; return J(r, 401, { ok: false }); } if (p.includes('/getChat')) return J(r, 200, { ok: true }); S.sent.push(b.text); return J(r, 200, { ok: true, result: { message_id: S.sent.length } }); }
+    if (p === '/admin_api/v1/campaigns') return J(r, 200, [{ id: 1 }, { id: 2 }]);
+    if (p === '/admin_api/v1/clicks/log') return J(r, 200, { rows: [], total: 7 });
+    if (p.startsWith('/bot')) { if (!p.startsWith('/bottg-test-token/')) { S.badAuth++; return J(r, 401, { ok: false }); } if (S.tgDown) return r.destroy();
+      if (p.includes('/getChat')) return J(r, S.badChat ? 400 : 200, S.badChat ? { ok: false, description: 'Bad Request: chat not found' } : { ok: true });
+      if (p.includes('/getMe')) return J(r, 200, { ok: true, result: {} }); if (p.includes('/getUpdates')) return J(r, 200, { ok: true, result: S.updates || [] }); S.sent.push(b.text); return J(r, 200, { ok: true, result: { message_id: S.sent.length } }); }
     if (p === '/heartbeat') { S.beats = (S.beats || 0) + 1; return J(r, 200, {}); }
     if (p.startsWith('/yt')) {
       if (q.headers.authorization !== 'Token yt-test-token') { S.badAuth++; return J(r, 401, {}); }
