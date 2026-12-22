@@ -13,3 +13,8 @@
 | Остановить всё прямо сейчас | | `make off`. Сбор данных продолжится. Вернуть: `sh scripts/ctl.sh env` |
 | Сменить ключ или цель | | Правка `.env`, затем `make up` |
 | Восстановить базу | | `docker compose exec -T postgres pg_restore -U optimizer -d optimizer --clean --if-exists < backups/optimizer-ДАТА.dump` |
+| Непонятно, что не работает | | `make diag`, затем `docker compose logs --tail=50 n8n` |
+| Сообщения в Telegram не приходят | Нет связи, сменился номер группы | `make diag` покажет связь, `make chat-id` новый номер |
+| Нужно войти в n8n, а пароль забыт | | `docker compose exec n8n n8n user-management:reset`, `docker compose restart n8n`, затем создать владельца заново |
+
+Первый запуск и типичные ошибки: [SETUP.md](SETUP.md).
