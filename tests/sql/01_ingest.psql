@@ -56,3 +56,10 @@ SELECT t.eq('автокалибровка переживает sync', (SELECT ta
 SELECT t.eq('убранная из .env кампания выключена', (SELECT mode FROM opt.campaign_cfg WHERE campaign_id='78'), 'off');
 SELECT opt.sync_config('{"campaign_ids":"77","target_lead":"0.8"}');
 SELECT t.eq('новая цель из .env принята', (SELECT target_msg FROM opt.campaign_cfg WHERE campaign_id='77'), 0.8::float8);
+-- BASE_CPM из .env: смена применяется и после первого запуска, но не затирает ставку из кабинета
+SELECT opt.sync_config('{"campaign_ids":"90","base_cpm":"1.5"}'), opt.load_campaign('90','{"cost":0.1}');
+SELECT t.eq('ставка в 15 раз ниже BASE_CPM не принята молча', (SELECT base_cpm FROM opt.campaign_cfg WHERE campaign_id='90'), 1.5::float8);
+SELECT opt.sync_config('{"campaign_ids":"90","base_cpm":"0.1"}');
+SELECT t.eq('новый BASE_CPM применён', (SELECT base_cpm FROM opt.campaign_cfg WHERE campaign_id='90'), 0.1::float8);
+SELECT opt.load_campaign('90','{"cost":0.12}'); SELECT opt.sync_config('{"campaign_ids":"90","base_cpm":"0.1"}');
+SELECT t.eq('ставка из кабинета не затёрта', (SELECT base_cpm FROM opt.campaign_cfg WHERE campaign_id='90'), 0.12::float8);

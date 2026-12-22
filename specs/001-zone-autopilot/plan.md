@@ -24,7 +24,7 @@
 | II. Сомневаешься, не решай | `opt.health()` до расчёта | да |
 | III. Статистика | `opt.kill_test()`, поля `spend, events, expected, p_value` | да |
 | IV. Запись подтверждается | `claim_calls()` → PUT → GET → `finish_decision()` | да |
-| V. Тест раньше кода | `tests/sql`, 127 проверок | да |
+| V. Тест раньше кода | `tests/sql`, 130 проверок | да |
 | VI. Ключи в .env | `scripts/check-secrets.sh`, проверка дампа n8n в сквозном тесте | да |
 | VII. Бот не меняется | `ingest()`, `qual_log` | да |
 
