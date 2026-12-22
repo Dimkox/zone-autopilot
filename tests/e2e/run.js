@@ -1,0 +1,76 @@
+// Сквозной тест: настоящий n8n + настоящий Postgres + имитация внешних API.
+// Нужны PG*-переменные (scripts/testdb.sh) и N8N_BIN с путём к n8n той же версии, что в docker-compose.yml.
+const { spawnSync, spawn, execFileSync } = require('child_process'); const fs = require('fs'), path = require('path'), os = require('os');
+const root = path.resolve(__dirname, '../..'), N8N = process.env.N8N_BIN || 'n8n', PORT = 8899, M = `http://127.0.0.1:${PORT}`;
+const db = 'opt_e2e_' + process.pid, dir = fs.mkdtempSync(path.join(os.tmpdir(), 'n8n-e2e-'));
+const secrets = ['kt-test-key', 'yt-test-token', 'tg-test-token', 'db-test-password'];
+const env = { ...process.env, PGDATABASE: db, N8N_USER_FOLDER: dir, N8N_ENCRYPTION_KEY: 'e2e-only-key', N8N_DIAGNOSTICS_ENABLED: 'false', N8N_BLOCK_ENV_ACCESS_IN_NODE: 'false', GENERIC_TIMEZONE: 'Europe/Moscow', N8N_LOG_LEVEL: 'error', N8N_RUNNERS_BROKER_PORT: '5690', N8N_PORT: '5691',
+  OPT_DB_HOST: process.env.PGHOST, OPT_DB_PORT: process.env.PGPORT || '5432', OPT_DB_NAME: db, OPT_DB_USER: process.env.PGUSER || 'postgres', OPT_DB_PASSWORD: 'db-test-password',
+  YOUTARGET_API_URL: M + '/yt', YOUTARGET_API_TOKEN: 'yt-test-token', YOUTARGET_CAMPAIGN_IDS: '101', KEITARO_URL: M + '/', KEITARO_API_KEY: 'kt-test-key', KEITARO_ZONE_PARAM: 'sub_id_1', KEITARO_CAMPAIGN_PARAM: 'sub_id_2',
+  OPTIMIZER_MODE: 'auto', TARGET_LEAD: '0.69', TARGET_QUAL: '2.78', TARGET_CAC: '100', MAX_CAC: '200', BASE_CPM: '1.5', HOLDOUT_PERCENT: '0', TELEGRAM_API_URL: M, TELEGRAM_BOT_TOKEN: 'tg-test-token', TELEGRAM_CHAT_ID: '-100', HEARTBEAT_URL: M + '/heartbeat' };
+let ok = 0, bad = 0; const eq = (n, a, b) => { const p = JSON.stringify(a) === JSON.stringify(b); p ? ok++ : bad++; console.log(`${p ? '  ok  ' : 'ОШИБКА'} ${n}${p ? '' : `: получено ${JSON.stringify(a)}, ожидалось ${JSON.stringify(b)}`}`); };
+const sql = (q, d = db) => execFileSync('psql', ['-qAtX', '-v', 'ON_ERROR_STOP=1', '-d', d, '-c', q], { env }).toString().trim();
+const n8n = (...a) => spawnSync(N8N, a, { env, encoding: 'utf8', timeout: 240000, maxBuffer: 1e9 });
+const wf = (id, expectFail) => { const r = n8n('execute', '--id=' + id); const good = r.status === 0 && !/Execution was NOT successful/.test(r.stdout + r.stderr); if (good === !!expectFail) { console.log((r.stdout + r.stderr).split('\n').filter(l => /rror|message/.test(l)).slice(0, 12).join('\n').slice(0, 2500)); } eq(`воркфлоу ${id} ${expectFail ? 'сообщил об ошибке' : 'выполнен'}`, good, !expectFail); };
+const get = async () => (await fetch(M + '/_state', { headers: { connection: 'close' } })).json(), set = b => fetch(M + '/_set', { method: 'POST', headers: { connection: 'close' }, body: JSON.stringify(b) });
+const day = n => new Date(Date.now() + 3 * 3600e3 - n * 864e5).toISOString().slice(0, 10);
+(async () => {
+  const mock = spawn(process.execPath, [path.join(__dirname, 'mock.js')], { env: { ...env, MOCK_PORT: PORT }, stdio: 'inherit' });
+  try {
+    await new Promise(r => setTimeout(r, 700)); sql(`CREATE DATABASE ${db}`, 'postgres'); execFileSync('sh', [path.join(root, 'db/migrate.sh')], { env });
+    // данные: 260 зон, 1300+ конверсий, то есть несколько страниц у обоих API
+    const zones = {}, spend = {}, conv = []; let k = 0;
+    const lead = (z, d, st = 'lead', sub = `28pd${++k}.3.e`, h = '12:00:00') => { conv.push({ conversion_id: 'c' + conv.length, sub_id: sub, status: st, click_datetime: `${day(d)} 11:00:00`, postback_datetime: `${day(d)} ${h}`, revenue: 0, sub_id_1: z.replace(':', '%3A'), sub_id_2: '101' }); return sub; };
+    const zone = (z, d, s) => { zones[z] = zones[z] || { enabled: true, coeff: 100 }; (spend[z] = spend[z] || {})[day(d)] = s; };
+    for (let d = 1; d <= 8; d++) { zone('900:bg', d, 100); for (let i = 0; i < 160; i++) lead('900:bg', d); for (let i = 0; i < 40; i++) lead('900:bg', d, 'reg', conv[conv.length - 160 + i * 0].sub_id, '18:00:00'); }
+    for (let i = 0; i < 255; i++) zone(`800:z${i}`, 2, 0.01);
+    zone('1:dead', 3, 6); zone('2:dead', 3, 5); zone('3:weak', 3, 20); for (let i = 0; i < 16; i++) lead('3:weak', 3);
+    const s = lead('3:weak', 3); lead('3:weak', 3, 'reg', s, '13:00:00'); lead('3:weak', 3, 'reject', s, '14:00:00');
+    conv.sort((a, b) => a.postback_datetime < b.postback_datetime ? -1 : 1);
+    await set({ zones, spend, conversions: conv });
+    eq('импорт ключей-ссылок', n8n('import:credentials', '--input=' + path.join(root, 'n8n/credentials/credentials.json')).status, 0);
+    eq('импорт воркфлоу', n8n('import:workflow', '--separate', '--input=' + path.join(root, 'n8n/workflows')).status, 0);
+    const ids = fs.readdirSync(path.join(root, 'n8n/workflows')).map(f => JSON.parse(fs.readFileSync(path.join(root, 'n8n/workflows', f))).id);
+    eq('публикация воркфлоу', ids.map(id => n8n('publish:workflow', '--id=' + id).status), ids.map(() => 0));
+
+    wf('zaCollectKt00001'); wf('zaCollectYt00001');
+    const subs = new Set(conv.map(c => c.sub_id)).size;
+    eq('все лиды в базе', +sql(`SELECT count(*) FROM opt.event WHERE type='message'`), subs);
+    eq('откат reject учтён', sql(`SELECT count(*) FROM opt.event WHERE subid='${s}' AND type='qualified'`), '0');
+    eq('все зоны всех страниц', +sql('SELECT count(DISTINCT zone_id) FROM opt.zone_spend'), Object.keys(zones).length);
+    eq('расход сходится', +sql('SELECT round(sum(spend),2) FROM opt.zone_spend'), +Object.values(spend).flatMap(o => Object.values(o)).reduce((a, b) => a + b, 0).toFixed(2));
+    eq('первая загрузка за 30 дней', sql('SELECT min(stat_date)::text FROM opt.zone_spend'), day(8));
+    eq('единица коэффициента', sql(`SELECT coeff_scale FROM opt.campaign_cfg WHERE campaign_id='101'`), '100');
+    wf('zaAutopilot00001');
+    eq('план на день', sql(`SELECT string_agg(unit_id||':'||action, ',' ORDER BY unit_id) FROM opt.decision WHERE status='queued' AND unit_id NOT LIKE '900%'`), '1:dead:kill,2:dead:kill,3:weak:weight');
+    let st = await get(); eq('до применения в сеть ничего не ушло', st.writes.length, 0);
+    wf('zaApply000000001'); st = await get();
+    eq('пробная запись: по одной каждого вида', [Object.values(st.zones).filter(z => !z.enabled).length, st.writes.length], [1, 2]);
+    // сбой сети на второй волне
+    await set({ fail: { 'PUT/yt/selective_coeffs/filter': 1 } }); wf('zaApply000000001');
+    eq('сбой записи: решение вернулось в очередь', sql(`SELECT count(*) FROM opt.decision WHERE status='queued' AND attempts=1 AND action='kill'`), '1');
+    sql(`UPDATE opt.decision SET claimed_at=now()-interval '10 min' WHERE status='queued'`); wf('zaApply000000001'); st = await get();
+    eq('повтор дожал', [st.zones['1:dead'].enabled, st.zones['2:dead'].enabled, st.zones['3:weak'].enabled], [false, false, true]);
+    eq('коэффициент в сети = в базе', Math.round(st.zones['3:weak'].coeff), Math.round(100 * +sql(`SELECT weight FROM opt.zone_state WHERE zone_id='3:weak'`)));
+    eq('очередь пуста', sql(`SELECT count(*) FROM opt.decision WHERE status IN ('queued','sending')`), '0');
+    const w = st.writes.length; wf('zaApply000000001'); wf('zaAutopilot00001'); st = await get(); eq('повторный запуск ничего не меняет', [st.writes.length, sql('SELECT count(*) FROM opt.run')], [w, '1']);
+    wf('zaCollectYt00001'); eq('свои правки не приняты за ручные', sql(`SELECT count(*) FROM opt.lock_manual('101')`), '0');
+    wf('zaWatchdog000001'); st = await get(); eq('отчёт дошёл в чат один раз', st.sent.filter(t => /Кампания 101/.test(t) && /Решения: отключить 2/.test(t)).length, 1); eq('внешний пульс', st.beats >= 1, true);
+    wf('zaWatchdog000001'); eq('без повторов', (await get()).sent.length, st.sent.length);
+    // Keitaro лежит
+    const t0 = sql(`SELECT events_loaded_at FROM opt.campaign_cfg WHERE campaign_id='101'`); await set({ fail: { 'conversions/log': 99 } }); wf('zaCollectKt00001', true);
+    eq('сбой сбора не выдан за успех', sql(`SELECT events_loaded_at FROM opt.campaign_cfg WHERE campaign_id='101'`), t0); await set({ fail: {} });
+    // пустой журнал и ответ массивом
+    await set({ conversions: [], wrapRows: false }); wf('zaCollectKt00001'); eq('пустой журнал: загрузка засчитана', sql(`SELECT events_loaded_at <> '${t0}' FROM opt.campaign_cfg WHERE campaign_id='101'`), 't');
+    await set({ conversions: [{ ...conv[0], sub_id: 'arr.1', conversion_id: 'arr' }] }); wf('zaCollectKt00001'); eq('ответ массивом', sql(`SELECT count(*) FROM opt.click WHERE subid='arr.1'`), '1');
+    // остановка кампании: $700 без продаж
+    sql(`UPDATE opt.campaign_cfg SET last_day_done=NULL, quality_through=current_date-1, sale_lag_days=0`); wf('zaAutopilot00001'); wf('zaApply000000001'); eq('кампания остановлена при CAC выше потолка', [(await get()).campaign.is_running, sql(`SELECT paused_rule FROM opt.campaign_cfg WHERE campaign_id='101'`)], [false, 'cac_ceiling']);
+    eq('ошибок авторизации не было', (await get()).badAuth, 0);
+    // ключи не осели в n8n
+    const dump = fs.readdirSync(path.join(dir, '.n8n')).filter(f => /sqlite/.test(f)).map(f => fs.readFileSync(path.join(dir, '.n8n', f), 'latin1')).join(''); eq('ключей нет в базе n8n', secrets.filter(x => dump.includes(x)), []);
+    const ex = path.join(dir, 'c.json'); n8n('export:credentials', '--all', '--decrypted', '--output=' + ex); eq('в n8n только ссылки на .env', secrets.filter(x => fs.readFileSync(ex, 'utf8').includes(x)), []);
+  } catch (e) { bad++; console.log('ОШИБКА', e.stack); } finally {
+    mock.kill(); if (!process.env.KEEP) { try { sql(`DROP DATABASE IF EXISTS ${db} WITH (FORCE)`, 'postgres'); fs.rmSync(dir, { recursive: true, force: true }); } catch {} } else console.log(db, dir);
+    console.log(bad ? `СКВОЗНОЙ ТЕСТ: ошибок ${bad}, прошло ${ok}` : `СКВОЗНОЙ ТЕСТ: все проверки прошли (${ok})`); process.exit(bad ? 1 : 0);
+  }
+})();
