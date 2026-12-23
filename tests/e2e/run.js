@@ -73,6 +73,12 @@ const day = n => new Date(Date.now() + 3 * 3600e3 - n * 864e5).toISOString().sli
       eq('остановлена в тот же день', [(await get()).campaign.is_running, sql(`SELECT paused_rule FROM opt.campaign_cfg WHERE campaign_id='101'`)], [false, 'tracking_today']);
       const stamp = new Date(Date.now() + 3 * 36e5).toISOString().slice(0, 19).replace('T', ' '), late = Array.from({ length: 95 }, (_, i) => ({ ...conv[0], conversion_id: 'late' + i, sub_id: 'late.' + i, status: 'lead', sub_id_1: '900%3Abg', click_datetime: stamp, postback_datetime: stamp })); await set({ conversions: [...conv, ...late] }); wf('zaCollectKt00001'); wf('zaCollectYt00001'); wf('zaWatchdog000001'); wf('zaApply000000001');
       eq('лиды дошли: запущена сама', [(await get()).campaign.is_running, sql(`SELECT paused_at IS NULL FROM opt.campaign_cfg WHERE campaign_id='101'`)], [true, 't']); await set({ spend, conversions: conv }); }
+    // ставку или лимит сменили в кабинете уже после сбора данных: повышение из очереди не уходит
+    { const bid = async (why, patch) => { const base = +sql(`SELECT base_cpm FROM opt.campaign_cfg WHERE campaign_id='101'`); sql(`UPDATE opt.campaign_cfg SET max_cpm=9 WHERE campaign_id='101'; INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,old_weight,new_weight) VALUES ('101','campaign','bid','bid','ramp',${base},${base}*1.2)`);
+        const s0 = await get(); await set(patch(s0.campaign)); const n = s0.writes.filter(w => 'cost' in w).length; wf('zaApply000000001');
+        eq(`повышение не ушло: ${why}`, [(await get()).writes.filter(w => 'cost' in w).length - n, sql(`SELECT status||': '||(api_response->>'why') FROM opt.decision WHERE action='bid' ORDER BY id DESC LIMIT 1`).replace(/[\d.]+/g, 'N')], [0, why]); };
+      await bid('expired: ставка в кабинете уже N, а не N', c => ({ campaign: { ...c, cost: 1.1 } })); eq('ставка человека на месте', [(await get()).campaign.cost, sql(`SELECT base_cpm FROM opt.campaign_cfg WHERE campaign_id='101'`)], [1.1, '1.1']);
+      await bid('expired: дневного лимита в кабинете нет', () => ({ dayLimit: null })); await set({ dayLimit: 5000 }); }
     // Keitaro лежит
     const t0 = sql(`SELECT events_loaded_at FROM opt.campaign_cfg WHERE campaign_id='101'`); await set({ fail: { 'conversions/log': 99 } }); wf('zaCollectKt00001', true);
     eq('сбой сбора не выдан за успех', sql(`SELECT events_loaded_at FROM opt.campaign_cfg WHERE campaign_id='101'`), t0); await set({ fail: {} });

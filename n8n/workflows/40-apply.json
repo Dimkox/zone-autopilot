@@ -56,7 +56,8 @@
       "position": [
         240,
         300
-      ]
+      ],
+      "executeOnce": true
     },
     {
       "name": "Есть что применять",
@@ -232,7 +233,7 @@
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "parameters": {
-        "content": "## Применение\nОчередь → запись в YouTarget → контрольное чтение → фиксация. Без подтверждения чтением решение применённым не считается. Лимиты, пробные записи и предохранитель живут в `opt.claim_calls()` и `opt.finish_decision()`.",
+        "content": "## Применение\nОчередь → запись в YouTarget → контрольное чтение → фиксация. Без подтверждения чтением решение применённым не считается. Лимиты, пробные записи и предохранитель живут в `opt.claim_calls()` и `opt.finish_decision()`.\nПеред отправкой ставки кампании она и дневной лимит читаются из кабинета заново: их мог сменить человек.",
         "width": 520,
         "height": 200
       },
@@ -241,6 +242,197 @@
         0,
         40
       ]
+    },
+    {
+      "name": "Ставки, ждущие отправки",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT campaign_id FROM opt.decision WHERE action='bid' AND status='queued'",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "zaApply0-bids",
+      "position": [
+        0,
+        660
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "name": "Есть ставка в очереди",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ !!$json.campaign_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "zaApply0-bidif",
+      "position": [
+        240,
+        560
+      ]
+    },
+    {
+      "name": "Ставка в кабинете",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.YOUTARGET_API_URL }}/campaigns/{{ $json.campaign_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 500
+            }
+          },
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "zaYoutarget00001",
+          "name": "YouTarget API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "id": "zaApply0-bidget",
+      "position": [
+        480,
+        560
+      ]
+    },
+    {
+      "name": "Обновить ставку",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.load_campaign($1, $2::jsonb)",
+        "options": {
+          "queryReplacement": "={{ [$('Есть ставка в очереди').item.json.campaign_id, JSON.stringify($json)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "zaApply0-bidload",
+      "position": [
+        720,
+        560
+      ]
+    },
+    {
+      "name": "Лимит в кабинете",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.YOUTARGET_API_URL }}/campaigns/{{ $('Есть ставка в очереди').item.json.campaign_id }}/limits",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 500
+            }
+          },
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "zaYoutarget00001",
+          "name": "YouTarget API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "id": "zaApply0-limget",
+      "position": [
+        960,
+        560
+      ]
+    },
+    {
+      "name": "Обновить лимит",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.load_limits($1, $2::jsonb)",
+        "options": {
+          "queryReplacement": "={{ [$('Есть ставка в очереди').item.json.campaign_id, JSON.stringify($json)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "zaApply0-limload",
+      "position": [
+        1200,
+        560
+      ]
     }
   ],
   "connections": {
@@ -248,7 +440,7 @@
       "main": [
         [
           {
-            "node": "Взять из очереди",
+            "node": "Ставки, ждущие отправки",
             "type": "main",
             "index": 0
           }
@@ -311,6 +503,79 @@
       ]
     },
     "Запустить сейчас": {
+      "main": [
+        [
+          {
+            "node": "Ставки, ждущие отправки",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ставки, ждущие отправки": {
+      "main": [
+        [
+          {
+            "node": "Есть ставка в очереди",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть ставка в очереди": {
+      "main": [
+        [
+          {
+            "node": "Ставка в кабинете",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Взять из очереди",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ставка в кабинете": {
+      "main": [
+        [
+          {
+            "node": "Обновить ставку",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Обновить ставку": {
+      "main": [
+        [
+          {
+            "node": "Лимит в кабинете",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Лимит в кабинете": {
+      "main": [
+        [
+          {
+            "node": "Обновить лимит",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Обновить лимит": {
       "main": [
         [
           {

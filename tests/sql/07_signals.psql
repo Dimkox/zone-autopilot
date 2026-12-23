@@ -76,7 +76,7 @@ CREATE OR REPLACE FUNCTION opt.usual_leads(p_campaign text, p_day date, a timest
 SELECT t.camp('20'); SELECT t.bg('20'); SELECT t.today('20',5,0); SELECT t.eq('$5 без лидов: рано', opt.pace_guard('20'), NULL::text);
 SELECT t.today('20',7,0); SELECT t.eq('$7 без лидов: стоп', opt.pace_guard('20'), 'pause'); SELECT t.eq('решение в очереди', (SELECT rule||status FROM opt.decision WHERE campaign_id='20'), 'tracking_todayqueued');
 SELECT t.eq('в чат ушло обещание пробного запуска', (SELECT body LIKE '%лиды пропали%пробный запуск.' FROM opt.outbox WHERE dedupe_key LIKE 'pace:20:%'), true), t.eq('на тех же данных второй раз не считаем', opt.pace_guard('20'), NULL::text);
-SELECT t.camp('21'); SELECT t.bg('21'); SELECT t.today('21',12,5); SELECT t.eq('лиды дорогие, но идут: не поломка', opt.pace_guard('21'), NULL::text);
+SELECT t.camp('21'); SELECT t.bg('21'); SELECT t.today('21',12,5); SELECT opt.pace_guard('21'); SELECT t.eq('лиды дорогие, но идут: не останавливаем', (SELECT count(*) FROM opt.decision WHERE campaign_id='21'), 0::bigint);  -- предупреждение spike здесь законно и зависит от часа
 SELECT t.today('21',7,0); UPDATE opt.campaign_cfg SET events_loaded_at=now()-interval '3 hours' WHERE campaign_id='21'; SELECT t.eq('данные старые: не судим', opt.pace_guard('21'), NULL::text);
 SELECT t.camp('22','shadow'); SELECT t.bg('22'); SELECT t.today('22',9,0); SELECT opt.pace_guard('22'); SELECT t.today('22',9,0); SELECT opt.pace_guard('22'); SELECT t.eq('shadow: одна запись в день', (SELECT count(*)||max(status) FROM opt.decision WHERE campaign_id='22'), '1shadow');
 SELECT t.camp('23'); SELECT t.bg('23'); SELECT t.today('23',9,0); INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,status) VALUES('23','campaign','23','resume','manual','applied'); SELECT t.eq('человек запустил сам: не спорим', opt.pace_guard('23'), NULL::text);
@@ -90,6 +90,20 @@ CREATE FUNCTION t.morning(r text) RETURNS text LANGUAGE sql AS $$ SELECT CASE WH
 SELECT t.stopped('24','tracking_today'); SELECT t.eq('наутро с 10 часов один пробный запуск', opt.pace_guard('24'), t.morning('probe'));
 SELECT t.stopped('25','tracking_today'); INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,status,created_at) VALUES('25','campaign','25','resume','probe','applied',now()-interval '1 day'); SELECT t.eq('второго подряд нет: ждём человека', opt.pace_guard('25'), NULL::text);
 SELECT t.stopped('26','cac_ceiling'); SELECT t.eq('чужую остановку не трогаем', opt.pace_guard('26'), NULL::text);
+-- #12: предупреждение о темпе. Расход задан долей от прошедших часов, поэтому ответ не зависит от времени запуска; до 3 часов ночи правило молчит
+CREATE FUNCTION t.pace(c text, k float8) RETURNS text LANGUAGE plpgsql AS $$ DECLARE h float8 := extract(epoch FROM now()-current_date)/3600; BEGIN
+  PERFORM t.camp(c); INSERT INTO opt.zone_spend(campaign_id,zone_id,stat_date,impressions,spend) SELECT c,'999:bg',current_date-g,600000,1000 FROM generate_series(1,7) g;
+  INSERT INTO opt.click SELECT c||'/p/'||g,c,'999:bg',current_date-1-(g%7)+interval '1 hour' FROM generate_series(1,7000) g; INSERT INTO opt.event(subid,type,happened_at) SELECT subid,'message',clicked_at FROM opt.click WHERE campaign_id=c;
+  PERFORM t.today(c, k*1000*h/24, greatest(1,ceil(k*1000*h/24)::int)); RETURN opt.pace_guard(c); END $$;
+CREATE FUNCTION t.after3(r text) RETURNS text LANGUAGE sql AS $$ SELECT CASE WHEN now() >= current_date+interval '3 hours' THEN r END $$;
+SELECT t.eq('темп втрое выше обычного: предупреждаем', t.pace('27',3), t.after3('spike')); SELECT t.eq('и не останавливаем', (SELECT count(*) FROM opt.decision WHERE campaign_id='27'), 0::bigint);
+SELECT t.eq('темп в полтора раза выше: молчим', t.pace('28',1.5), NULL::text);
+-- #11: источник ещё не загружен
+CREATE FUNCTION t.src(c text, s timestamptz, e timestamptz) RETURNS text LANGUAGE sql AS $$ UPDATE opt.campaign_cfg SET spend_loaded_at=s, events_loaded_at=e, pace_checked_at=NULL WHERE campaign_id=c;
+  SELECT coalesce(opt.pace_guard(c),'-')||':'||(SELECT count(*) FROM opt.decision WHERE campaign_id=c)||':'||(SELECT coalesce(pace_checked_at::text,'не отмечено') FROM opt.campaign_cfg WHERE campaign_id=c) $$;
+SELECT t.camp('29'); INSERT INTO opt.zone_spend(campaign_id,zone_id,stat_date,impressions,spend) VALUES('29','1:s',current_date,10000,100);
+SELECT t.eq('нет '||n||': не судим и пару не отмечаем', t.src('29',s,e), '-:0:не отмечено') FROM (VALUES ('лидов',now(),NULL),('расхода',NULL,now()),('обоих',NULL,NULL),('свежих лидов',now(),now()-interval '3 hours'),('свежего расхода',now()-interval '3 hours',now()),('ничего свежего',now()-interval '3 hours',now()-interval '3 hours')) v(n,s,e);
+SELECT t.src('29',now(),NULL); UPDATE opt.campaign_cfg SET events_loaded_at=now()+interval '10 minutes' WHERE campaign_id='29'; SELECT t.eq('источник догрузился: та же пара проверена', opt.pace_guard('29'), 'pause');
 SELECT opt.watchdog(); SELECT t.eq('сторож вызывает контроль трат', (SELECT count(*) FROM opt.campaign_cfg WHERE campaign_id IN ('1','2') AND pace_checked_at IS NULL), 0::bigint);
 SELECT d FROM def \gexec
 
@@ -123,6 +137,33 @@ SELECT t.rc('44'); SELECT t.after('44',9000,17,35); UPDATE opt.campaign_cfg SET 
 -- ставка и остановка не мешают друг другу
 SELECT t.rc('45'); SELECT opt.ramp('45'); INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule) VALUES ('45','campaign','45','pause','cac_ceiling'); SELECT t.eq('пауза не ждёт ставку', (SELECT count(*) FROM opt.decision WHERE campaign_id='45' AND status='queued'), 2::bigint);
 UPDATE opt.campaign_cfg SET breaker_until=now()+interval '1 hour' WHERE campaign_id='45'; SELECT t.eq('под предохранителем уходит только пауза', (SELECT string_agg(path,',') FROM opt.claim_calls() WHERE path LIKE '%/45/%' OR body->'ids'='[45]'), '/campaigns/batch/status');
+-- #10: условия изменились, пока ставка ждала отправки
+CREATE FUNCTION t.q(c text, set_ text DEFAULT NULL, o float8 DEFAULT 1.5, n float8 DEFAULT 1.875, r text DEFAULT 'ramp') RETURNS text LANGUAGE plpgsql AS $$ DECLARE d bigint; x text; BEGIN
+  PERFORM t.camp(c); UPDATE opt.campaign_cfg SET max_cpm=4, day_limit=50, base_cpm=o, net_cpm=o WHERE campaign_id=c;
+  INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,old_weight,new_weight) VALUES (c,'campaign','bid','bid',r,o,n) RETURNING id INTO d;
+  IF set_ IS NOT NULL THEN EXECUTE set_||' WHERE campaign_id='''||c||''''; END IF;
+  SELECT body->>'cost' INTO x FROM opt.claim_calls() WHERE decision_id=d; RETURN coalesce(x, (SELECT status||': '||(api_response->>'why') FROM opt.decision WHERE id=d)); END $$;
+SELECT t.eq('повышение: '||n, t.q('60'||i, q), w) FROM (VALUES
+  (1,'условия прежние',NULL,'1.875'), (2,'потолок снижен','UPDATE opt.campaign_cfg SET max_cpm=1.6','expired: выше потолка MAX_CPM 1.6'), (3,'потолок убран','UPDATE opt.campaign_cfg SET max_cpm=NULL','expired: потолок MAX_CPM убран'),
+  (4,'ровно в потолок','UPDATE opt.campaign_cfg SET max_cpm=1.875','1.875'), (5,'лимита нет','UPDATE opt.campaign_cfg SET day_limit=NULL','expired: дневного лимита в кабинете нет'), (6,'лимит ноль','UPDATE opt.campaign_cfg SET day_limit=0','expired: дневного лимита в кабинете нет'),
+  (7,'режим сменён','UPDATE opt.campaign_cfg SET mode=''shadow''','expired: режим уже не auto'), (8,'кампания остановлена','UPDATE opt.campaign_cfg SET paused_at=now()','expired: кампания остановлена'),
+  (9,'решение вчерашнее','UPDATE opt.decision SET created_at=current_date-interval ''1 minute''','expired: решение вчерашнее'), (10,'человек сменил ставку','UPDATE opt.campaign_cfg SET net_cpm=3, base_cpm=3','expired: ставка в кабинете уже 3, а не 1.5')) v(i,n,q,w);
+SELECT t.eq('снижение: '||n, t.q('62'||i, q, 1.875, x, r), w) FROM (VALUES
+  (1,'откат шага без потолка и лимита','UPDATE opt.campaign_cfg SET max_cpm=NULL, day_limit=NULL',1.5,'ramp_back','1.5'), (2,'до нового потолка','UPDATE opt.campaign_cfg SET max_cpm=1.7',1.7,'cap','1.7'), (3,'человек уже сменил','UPDATE opt.campaign_cfg SET net_cpm=1, base_cpm=1',1.5,'ramp_back','expired: ставка в кабинете уже 1, а не 1.875')) v(i,n,q,x,r,w);
+SELECT t.q('64'); UPDATE opt.decision SET claimed_at=now()-interval '20 minutes' WHERE campaign_id='64'; UPDATE opt.campaign_cfg SET max_cpm=1.6 WHERE campaign_id='64'; SELECT count(*) FROM opt.claim_calls(); SELECT t.eq('ответа не дождались, потолок снижен: не повторяем', (SELECT status||': '||(api_response->>'why') FROM opt.decision WHERE campaign_id='64'), 'expired: выше потолка MAX_CPM 1.6');
+SELECT t.q('65'); UPDATE opt.decision SET claimed_at=now()-interval '20 minutes' WHERE campaign_id='65'; SELECT opt.load_campaign('65','{"cost":1.875}'); SELECT count(*) FROM opt.claim_calls(); SELECT t.eq('ответа не дождались, а ставка уже в кабинете: применено, не дублируем', (SELECT status||': '||(applied_at=claimed_at) FROM opt.decision WHERE campaign_id='65'), 'applied: true');
+SELECT t.q('66'); SELECT opt.finish_decision(id,ARRAY[204],'{"cost":3}') FROM opt.decision WHERE campaign_id='66'; SELECT t.eq('человек сменил ставку во время записи: не затираем', (SELECT status||':'||base_cpm||':'||fail_streak FROM opt.decision JOIN opt.campaign_cfg USING (campaign_id) WHERE campaign_id='66'), 'expired:3:0');
+SELECT t.q('67',NULL,0.1,0.105); SELECT t.eq('мелкая ставка: непринятый шаг не засчитан', left(opt.finish_decision((SELECT id FROM opt.decision WHERE campaign_id='67'),ARRAY[204],'{"cost":0.1}'),5), 'retry');
+SELECT t.rc('68',50,1.6006); SELECT opt.ramp('68'); SELECT t.eq('шаг не округляется выше потолка', t.bid('68'), 'ramp:1.5→1.6');
+SELECT t.rc('69'); SELECT opt.load_campaign('69','{"cost":0.1}'); SELECT opt.ramp('69'); SELECT t.eq('в кабинете 0.1, а BASE_CPM 1.5: ставку не трогаем', t.bid('69'), NULL::text);
+-- потолок снизили ниже поднятой ставки: опускаем сразу, даже если лиды не грузятся; ставку человека не трогаем
+CREATE FUNCTION t.over(c text, b float8) RETURNS text LANGUAGE sql AS $$ SELECT t.camp(c); UPDATE opt.campaign_cfg SET base_cpm=b, max_cpm=1.6, day_limit=50, events_loaded_at=now()-interval '5 hours', last_day_done=current_date WHERE campaign_id=c;
+  INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,old_weight,new_weight,status,applied_at) VALUES (c,'campaign','bid','bid','ramp',1.5,1.875,'applied',now()-interval '1 day'); SELECT opt.enforce_cap(c); SELECT opt.enforce_cap(c); SELECT NULL::text $$;
+SELECT t.over('70',1.875); SELECT t.eq('опускаем до потолка', t.bid('70'), 'cap:1.875→1.6'), t.eq('один раз', (SELECT count(*) FROM opt.decision WHERE campaign_id='70' AND rule='cap'), 1::bigint);
+SELECT t.over('71',2.5); SELECT t.eq('ставка человека выше потолка: его дело', t.bid('71'), NULL::text);
+-- FR-021: лид пришёл, пока отключение по кликам ждало отправки
+SELECT t.camp('72'); INSERT INTO opt.decision(campaign_id,unit_id,action,rule) VALUES ('72','1:late','kill','click_cost'),('72','1:dead','kill','no_visits'); INSERT INTO opt.click VALUES ('72/l','72','1:late',now()); INSERT INTO opt.event(subid,type,happened_at) VALUES ('72/l','message',now());
+SELECT t.eq('зону с лидом не отключаем, без лида отключаем', (SELECT string_agg(body->>'zone_id',',') FROM opt.claim_calls() WHERE body->>'campaign_id'='72'), '1:dead');
 SELECT opt.sync_config('{"campaign_ids":"30","max_cpm":""}'); SELECT t.eq('MAX_CPM пуст: выключено', (SELECT max_cpm FROM opt.campaign_cfg WHERE campaign_id='30'), NULL::float8);
 -- отчёт
 SELECT t.camp('50'); SELECT t.bgv('50'); SELECT t.zone('50','1:ghost',1,6), t.vis('50','1:ghost',1,0,0); SELECT opt.load_totals('50',jsonb_build_object('items',jsonb_build_array(jsonb_build_object('datetime',current_date-1,'advspent',20)))); SELECT opt.daily_run('50');
