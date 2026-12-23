@@ -249,7 +249,7 @@
       "typeVersion": 2.6,
       "parameters": {
         "operation": "executeQuery",
-        "query": "SELECT campaign_id FROM opt.decision WHERE action='bid' AND status='queued'",
+        "query": "SELECT campaign_id FROM opt.decision d JOIN opt.campaign_cfg c USING (campaign_id) WHERE c.network='youtarget' AND d.action='bid' AND d.status='queued'",
         "options": {}
       },
       "credentials": {

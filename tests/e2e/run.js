@@ -3,10 +3,10 @@
 const { spawnSync, spawn, execFileSync } = require('child_process'); const fs = require('fs'), path = require('path'), os = require('os');
 const root = path.resolve(__dirname, '../..'), N8N = process.env.N8N_BIN || 'n8n', PORT = 8899, M = `http://127.0.0.1:${PORT}`;
 const db = 'opt_e2e_' + process.pid, dir = fs.mkdtempSync(path.join(os.tmpdir(), 'n8n-e2e-'));
-const secrets = ['kt-test-key', 'yt-test-token', 'tg-test-token', 'db-test-password'];
+const secrets = ['kt-test-key', 'yt-test-token', 're-test-key', 'tg-test-token', 'db-test-password'];
 const env = { ...process.env, PGDATABASE: db, N8N_USER_FOLDER: dir, N8N_ENCRYPTION_KEY: 'e2e-only-key', N8N_DIAGNOSTICS_ENABLED: 'false', N8N_BLOCK_ENV_ACCESS_IN_NODE: 'false', GENERIC_TIMEZONE: 'Europe/Moscow', N8N_LOG_LEVEL: 'error', N8N_RUNNERS_BROKER_PORT: '5690', N8N_PORT: '5691',
   OPT_DB_HOST: process.env.PGHOST, OPT_DB_PORT: process.env.PGPORT || '5432', OPT_DB_NAME: db, OPT_DB_USER: process.env.PGUSER || 'postgres', OPT_DB_PASSWORD: 'db-test-password',
-  YOUTARGET_API_URL: M + '/yt', YOUTARGET_API_TOKEN: 'yt-test-token', YOUTARGET_CAMPAIGN_IDS: '101', KEITARO_URL: M + '/', KEITARO_API_KEY: 'kt-test-key', KEITARO_ZONE_PARAM: 'sub_id_1', KEITARO_CAMPAIGN_PARAM: 'sub_id_2',
+  YOUTARGET_API_URL: M + '/yt', YOUTARGET_API_TOKEN: 'yt-test-token', YOUTARGET_CAMPAIGN_IDS: '101', REACHEFFECT_API_URL: M + '/re', REACHEFFECT_API_KEY: 're-test-key', REACHEFFECT_CAMPAIGN_IDS: '', REACHEFFECT_BASE_CPM: '0.2', REACHEFFECT_MAX_CPM: '0.5', KEITARO_URL: M + '/', KEITARO_API_KEY: 'kt-test-key', KEITARO_ZONE_PARAM: 'sub_id_1', KEITARO_CAMPAIGN_PARAM: 'sub_id_2',
   OPTIMIZER_MODE: 'auto', TARGET_LEAD: '0.69', TARGET_QUAL: '2.78', TARGET_CAC: '100', MAX_CAC: '200', BASE_CPM: '1.5', MAX_CPM: '1.8', HOLDOUT_PERCENT: '0', TELEGRAM_API_URL: M, TELEGRAM_BOT_TOKEN: 'tg-test-token', TELEGRAM_CHAT_ID: '-100', HEARTBEAT_URL: M + '/heartbeat' };
 let ok = 0, bad = 0; const eq = (n, a, b) => { const p = JSON.stringify(a) === JSON.stringify(b); p ? ok++ : bad++; console.log(`${p ? '  ok  ' : 'ОШИБКА'} ${n}${p ? '' : `: получено ${JSON.stringify(a)}, ожидалось ${JSON.stringify(b)}`}`); };
 const sql = (q, d = db) => execFileSync('psql', ['-qAtX', '-v', 'ON_ERROR_STOP=1', '-d', d, '-c', q], { env }).toString().trim();
@@ -14,6 +14,39 @@ const n8n = (...a) => spawnSync(N8N, a, { env, encoding: 'utf8', timeout: 240000
 const wf = (id, expectFail) => { const r = n8n('execute', '--id=' + id); const good = r.status === 0 && !/Execution was NOT successful/.test(r.stdout + r.stderr); if (good === !!expectFail) { console.log((r.stdout + r.stderr).split('\n').filter(l => /rror|message/.test(l)).slice(0, 12).join('\n').slice(0, 2500)); } eq(`воркфлоу ${id} ${expectFail ? 'сообщил об ошибке' : 'выполнен'}`, good, !expectFail); };
 const get = async () => (await fetch(M + '/_state', { headers: { connection: 'close' } })).json(), set = b => fetch(M + '/_set', { method: 'POST', headers: { connection: 'close' }, body: JSON.stringify(b) });
 const day = n => new Date(Date.now() + 3 * 3600e3 - n * 864e5).toISOString().slice(0, 10);
+// ReachEffect: подключается к уже работающей базе, YouTarget при этом не задет
+const reach = async () => {
+  const R = async () => (await get()).re, setR = async p => set({ re: { ...await R(), ...p } }), q = () => sql(`UPDATE opt.decision SET claimed_at=NULL WHERE status='queued'`);
+  wf('zaCollectRe00001'); wf('zaApplyRe0000001'); eq('ReachEffect не настроен: ни одного запроса', (await R()).calls, 0);
+  const spend = {}, conv = [], visits = {}, src = (z, d, v) => { (spend[z] = spend[z] || {})[day(d)] = v; if (z) (visits[day(d)] = visits[day(d)] || {})['re500|' + z] = [Math.round(v / 0.2 * 640), z === 'bg' ? 900 : 60]; };
+  const lead = (z, d, st = 'lead', sub = 're.' + conv.length, c = 're500') => { conv.push({ conversion_id: 'r' + conv.length, sub_id: sub, status: st, click_datetime: `${day(d)} 09:00:00`, postback_datetime: `${day(d)} 09:05:00`, revenue: 0, sub_id_1: z, sub_id_2: c }); return sub; };
+  for (let d = 1; d <= 8; d++) { src('bg', d, 60); for (let i = 0; i < 110; i++) { const s = lead('bg', d, 'lead', undefined, i % 2 ? 're500' : '500'); if (i < 45) lead('bg', d, 'reg', s); } src('', d, 3); for (let i = 0; i < 5; i++) lead('', d); }
+  for (let i = 0; i < 1100; i++) src('tail' + i, 2, 0.002);  // две страницы отчёта
+  src('dead+1/a', 3, 9); src('dead2', 3, 7); src('dead3', 3, 5);
+  await set({ conversions: conv, visits, wrapRows: true }); await setR({ spend }); env.REACHEFFECT_CAMPAIGN_IDS = '500';
+  const yt = (await get()).writes.length; wf('zaCollectRe00001'); sql(`UPDATE opt.campaign_cfg SET override_mode='off' WHERE campaign_id='101'`); wf('zaCollectKt00001'); wf('zaCollectRe00001');
+  const paid = Object.values(spend).flatMap(o => Object.values(o)).reduce((a, b) => a + b, 0);
+  eq('расход по источникам, все страницы', sql(`SELECT count(DISTINCT zone_id)||':'||round(sum(spend),2) FROM opt.zone_spend WHERE campaign_id='re500'`), Object.keys(spend).length + ':' + paid.toFixed(2)); eq('итог кампании', +sql(`SELECT round(sum(spend),2) FROM opt.campaign_spend WHERE campaign_id='re500'`), +paid.toFixed(2));
+  eq('лиды у ReachEffect, с re и без', sql(`SELECT count(DISTINCT e.subid) FROM opt.event e JOIN opt.click k USING (subid) WHERE k.campaign_id='re500' AND e.type='message'`), String(new Set(conv.map(c => c.sub_id)).size)); eq('визиты у ReachEffect', sql(`SELECT count(DISTINCT zone_id) FROM opt.zone_visit WHERE campaign_id='re500' AND zone_id<>''`), String(Object.keys(spend).length - 1));
+  eq('ставка, лимит, объявления', sql(`SELECT base_cpm||':'||day_limit||':'||net_ads::text||':'||coalesce(filter_id::text,'-') FROM opt.campaign_cfg WHERE campaign_id='re500'`), '0.2:5000:{71}:-');
+  sql(`UPDATE opt.campaign_cfg SET bid_since=current_date-9, sale_lag_days=60 WHERE campaign_id='re500'`); wf('zaAutopilot00001');
+  eq('план ReachEffect', sql(`SELECT string_agg(unit_id||':'||action, ',' ORDER BY unit_id) FROM opt.decision WHERE campaign_id='re500' AND status='queued'`), 'bid:bid,dead+1/a:kill,dead2:kill,dead3:kill');
+  // список создан, а ответ потерян: второй раз находим его по имени, а не создаём
+  await setR({ dropReply: true }); wf('zaApplyRe0000001'); let r = await R(), own = () => r.lists.filter(f => f.name === 'zone-autopilot 500' && f.type === 'subid_excl');
+  eq('ответ потерян: не засчитано, ставка прошла', [own().length, sql(`SELECT count(*) FROM opt.decision WHERE campaign_id='re500' AND status='applied' AND action='kill'`), r.ads.map(a => a.bid_amount)], [1, '0', [0.25, 0.9]]);
+  q(); wf('zaApplyRe0000001'); r = await R(); eq('список найден и не продублирован', [own().length, own()[0].items.length, own()[0].campaign_ids, own()[0].ad_type], [1, 1, [500], 11]);
+  wf('zaApplyRe0000001'); r = await R(); eq('остальные источники отключены', [[...own()[0].items].sort(), sql(`SELECT count(*) FROM opt.decision WHERE campaign_id='re500' AND status IN ('queued','sending')`)], [['dead+1/a', 'dead2', 'dead3'], '0']);
+  eq('список другого типа не тронут', r.lists[0].items, ['x']); wf('zaCollectRe00001'); eq('свои правки не приняты за ручные', sql(`SELECT count(*) FROM opt.lock_manual('re500')`), '0');
+  // поздняя продажа возвращает источник
+  sql(`UPDATE opt.zone_state SET since=now()-interval '1 day' WHERE campaign_id='re500' AND zone_id='dead+1/a'; UPDATE opt.decision SET applied_at=now()-interval '1 day' WHERE campaign_id='re500'; INSERT INTO opt.decision(campaign_id,unit_id,action,rule,old_weight) VALUES ('re500','dead+1/a','restore','late_sale',1)`);
+  wf('zaApplyRe0000001'); r = await R(); eq('источник возвращён, знаки в номере не мешают', [[...own()[0].items].sort(), sql(`SELECT state FROM opt.zone_state WHERE campaign_id='re500' AND zone_id='dead+1/a'`)], [['dead2', 'dead3'], 'active']);
+  // человек вынул источник из списка
+  await setR({ lists: r.lists.map(f => f.id === own()[0].id ? { ...f, items: ['dead3'] } : f) }); sql(`UPDATE opt.zone_state SET since=now()-interval '1 day' WHERE campaign_id='re500'`); wf('zaCollectRe00001'); eq('ручное включение закреплено', sql(`SELECT string_agg(z, ',') FROM opt.lock_manual('re500') z`), 'dead2');
+  // остановка и запуск
+  sql(`INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule) VALUES ('re500','campaign','re500','pause','tracking_today')`); wf('zaApplyRe0000001'); eq('кампания остановлена', [(await R()).card.is_paused, sql(`SELECT paused_rule FROM opt.campaign_cfg WHERE campaign_id='re500'`)], [true, 'tracking_today']);
+  sql(`SELECT opt.request_resume('re500')`); wf('zaApplyRe0000001'); eq('и запущена', [(await R()).card.is_paused, sql(`SELECT paused_at IS NULL FROM opt.campaign_cfg WHERE campaign_id='re500'`)], [false, 't']);
+  eq('YouTarget при этом не задет', (await get()).writes.length, yt); sql(`INSERT INTO opt.decision(campaign_id,unit_id,action,rule) VALUES ('re500','tail1','kill','msg_cost'); INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,old_weight,new_weight) VALUES ('re500','campaign','bid','bid','ramp',0.25,0.3)`); wf('zaApply000000001'); eq('воркфлоу YouTarget чужую очередь не берёт', sql(`SELECT status FROM opt.decision WHERE unit_id='tail1'`), 'queued');
+};
 (async () => {
   const mock = spawn(process.execPath, [path.join(__dirname, 'mock.js')], { env: { ...env, MOCK_PORT: PORT }, stdio: 'inherit' });
   try {
@@ -90,7 +123,8 @@ const day = n => new Date(Date.now() + 3 * 3600e3 - n * 864e5).toISOString().sli
     // запуск вручную: пока сеть не подтвердила, кампания считается остановленной
     sql(`SELECT opt.request_resume('101')`); await set({ ignoreStart: true }); wf('zaApply000000001'); eq('запуск не подтверждён: пауза сохранена', sql(`SELECT (paused_at IS NOT NULL)||':'||(SELECT status FROM opt.decision WHERE action='resume' AND rule='manual') FROM opt.campaign_cfg WHERE campaign_id='101'`), 'true:queued');
     await set({ ignoreStart: false }); sql(`UPDATE opt.decision SET claimed_at=NULL WHERE status='queued'`); wf('zaApply000000001'); eq('запуск подтверждён', [(await get()).campaign.is_running, sql(`SELECT (paused_at IS NULL)||':'||(SELECT status FROM opt.decision WHERE action='resume' AND rule='manual') FROM opt.campaign_cfg WHERE campaign_id='101'`)], [true, 'true:applied']);
-    eq('ошибок авторизации не было', (await get()).badAuth, 0);
+    await reach(); // вторая сеть включается позже первой, на той же базе
+    eq('лишних адресов не запрашивали', (await get()).miss || [], []); eq('ошибок авторизации не было', (await get()).badAuth, 0);
     // ключи не осели в n8n
     const dump = fs.readdirSync(path.join(dir, '.n8n')).filter(f => /sqlite/.test(f)).map(f => fs.readFileSync(path.join(dir, '.n8n', f), 'latin1')).join(''); eq('ключей нет в базе n8n', secrets.filter(x => dump.includes(x)), []);
     const ex = path.join(dir, 'c.json'); n8n('export:credentials', '--all', '--decrypted', '--output=' + ex); eq('в n8n только ссылки на .env', secrets.filter(x => fs.readFileSync(ex, 'utf8').includes(x)), []);

@@ -11,6 +11,8 @@
 
     https://TRACKER/ALIAS?external_id={click_id}&sub_id_1={zone_id}&sub_id_2={campaign}&sub_id_3={creative}&cost={cpc}
 
+Ссылка ReachEffect: [contracts/reacheffect.md](./reacheffect.md). Источник и номер кампании приходят в тех же параметрах.
+
 ## Что уже шлют бот и CRM (не меняется)
 
 | Событие | `status` | `tid` | Как понимает автопилот |

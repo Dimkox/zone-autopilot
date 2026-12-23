@@ -52,3 +52,13 @@
 - [x] T033 #11: `pace_guard` там же
 - [x] T034 #12: `tests/sql/07_signals.psql` не зависит от времени запуска
 - [x] T035 Найдено рядом: подтверждение мелкой ставки, округление выше потолка, отключение по кликам после пришедшего лида, снижение потолка, расхождение ставки с `BASE_CPM`
+
+## Phase 10: 1.3.0, ReachEffect
+- [x] T036 `specs/001-zone-autopilot/contracts/reacheffect.md` по OpenAPI сети
+- [x] T037 [US9] `tests/sql/09_reacheffect.psql`
+- [x] T038 [US9] `db/migrations/012_reacheffect.sql` (FR-026…FR-029)
+- [x] T039 [US9] `n8n/workflows/25-collect-reacheffect.json`, `45-apply-reacheffect.json` (FR-030), общие места в `10`, `20`, `40`
+- [x] T040 `.env.example`, `docker-compose.yml`, `scripts/preflight.js`, `diag.js`, `ctl.sh`
+- [x] T041 `tests/e2e/`: имитация ReachEffect, подключение второй сети к работающей базе
+- [x] T042 `tests/sim/closed_loop.py`: вариант без ставок по источникам
+- [ ] T043 Настоящий ключ и кампания ReachEffect

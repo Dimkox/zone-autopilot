@@ -1,0 +1,745 @@
+{
+  "id": "zaCollectRe00001",
+  "name": "25 Сбор: ReachEffect",
+  "active": false,
+  "nodes": [
+    {
+      "name": "Каждый час :17",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "17 * * * *"
+            }
+          ]
+        }
+      },
+      "id": "07e78a73-0000-4000-8000-000000000000",
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "name": "Запустить сейчас",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "parameters": {},
+      "id": "9fb7342f-0000-4000-8000-000000000001",
+      "position": [
+        0,
+        480
+      ]
+    },
+    {
+      "name": "Настройки из .env",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.sync_config($1::jsonb) AS campaigns",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify({campaign_ids: $env.YOUTARGET_CAMPAIGN_IDS, re_campaign_ids: $env.REACHEFFECT_CAMPAIGN_IDS, mode: $env.OPTIMIZER_MODE, target_lead: $env.TARGET_LEAD, target_qual: $env.TARGET_QUAL, target_cac: $env.TARGET_CAC, max_cac: $env.MAX_CAC, base_cpm: $env.BASE_CPM, max_cpm: $env.MAX_CPM, re_base_cpm: $env.REACHEFFECT_BASE_CPM, re_max_cpm: $env.REACHEFFECT_MAX_CPM, holdout_percent: $env.HOLDOUT_PERCENT})] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "23c7bdaa-0000-4000-8000-000000000002",
+      "position": [
+        220,
+        300
+      ]
+    },
+    {
+      "name": "Кампании и дни",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT campaign_id, net_id, day FROM opt.re_days()",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "bdced1f6-0000-4000-8000-000000000003",
+      "position": [
+        440,
+        300
+      ],
+      "executeOnce": true
+    },
+    {
+      "name": "Есть кампании",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ !!$json.campaign_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "c3c77a81-0000-4000-8000-000000000004",
+      "position": [
+        660,
+        300
+      ]
+    },
+    {
+      "name": "Расход по источникам",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.REACHEFFECT_API_URL }}/advertiser/stats",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 1100
+            }
+          },
+          "pagination": {
+            "pagination": {
+              "paginationMode": "updateAParameterInEachRequest",
+              "parameters": {
+                "parameters": [
+                  {
+                    "type": "qs",
+                    "name": "page",
+                    "value": "={{ $pageCount + 1 }}"
+                  }
+                ]
+              },
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ ($response.body.rows ?? []).length < 1000 }}",
+              "limitPagesFetched": true,
+              "maxRequests": 200,
+              "requestInterval": 1100
+            }
+          }
+        },
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "from",
+              "value": "={{ $json.day }}"
+            },
+            {
+              "name": "to",
+              "value": "={{ $json.day }}"
+            },
+            {
+              "name": "group_by",
+              "value": "subid"
+            },
+            {
+              "name": "metrics",
+              "value": "views,clicks,paid"
+            },
+            {
+              "name": "filter[campaign_id]",
+              "value": "={{ $json.net_id }}"
+            },
+            {
+              "name": "per_page",
+              "value": "1000"
+            },
+            {
+              "name": "sort",
+              "value": "-paid"
+            }
+          ]
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "zaReacheffect001",
+          "name": "ReachEffect API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "id": "75162bdf-0000-4000-8000-000000000005",
+      "position": [
+        880,
+        300
+      ]
+    },
+    {
+      "name": "Записать расход",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.load_re_spend($1, $2::date, $3::jsonb) AS sources",
+        "options": {
+          "queryReplacement": "={{ [$('Кампании и дни').item.json.campaign_id, $('Кампании и дни').item.json.day, JSON.stringify($json)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "b211245f-0000-4000-8000-000000000006",
+      "position": [
+        1100,
+        300
+      ]
+    },
+    {
+      "name": "Кампании",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT campaign_id, net_id FROM opt.campaign_cfg WHERE network='reacheffect' AND mode <> 'off' ORDER BY 1",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "54c03b14-0000-4000-8000-000000000007",
+      "position": [
+        1320,
+        300
+      ],
+      "executeOnce": true
+    },
+    {
+      "name": "Есть кампания",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ !!$json.campaign_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "b2552f01-0000-4000-8000-000000000008",
+      "position": [
+        1540,
+        300
+      ]
+    },
+    {
+      "name": "Списки кабинета",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.REACHEFFECT_API_URL }}/filters?type=subid_excl",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 1100
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "zaReacheffect001",
+          "name": "ReachEffect API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "id": "feb91b03-0000-4000-8000-000000000009",
+      "position": [
+        1760,
+        300
+      ]
+    },
+    {
+      "name": "Найти свой список",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.find_list($1, $2::jsonb) AS filter_id",
+        "options": {
+          "queryReplacement": "={{ [$('Кампании').item.json.campaign_id, JSON.stringify($json)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "f33f1b15-0000-4000-8000-000000000010",
+      "position": [
+        1980,
+        300
+      ]
+    },
+    {
+      "name": "Карточка кампании",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.REACHEFFECT_API_URL }}/campaigns/ron/{{ $('Кампании').item.json.net_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 1100
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "zaReacheffect001",
+          "name": "ReachEffect API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "id": "c91e29c0-0000-4000-8000-000000000011",
+      "position": [
+        2200,
+        300
+      ]
+    },
+    {
+      "name": "Объявления и ставки",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.REACHEFFECT_API_URL }}/campaigns/ron/{{ $('Кампании').item.json.net_id }}/ads?per_page=100",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 1100
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "zaReacheffect001",
+          "name": "ReachEffect API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "id": "2ca7bb5d-0000-4000-8000-000000000012",
+      "position": [
+        2420,
+        300
+      ]
+    },
+    {
+      "name": "Загрузка завершена",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.load_re_campaign($1, $2::jsonb, $3::jsonb), opt.mark_spend_loaded($1), (SELECT filter_id FROM opt.campaign_cfg WHERE campaign_id=$1) AS filter_id",
+        "options": {
+          "queryReplacement": "={{ [$('Кампании').item.json.campaign_id, JSON.stringify($('Карточка кампании').item.json), JSON.stringify($json)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "2f3b2823-0000-4000-8000-000000000013",
+      "position": [
+        2640,
+        300
+      ]
+    },
+    {
+      "name": "Есть список",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ !!$json.filter_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "efa3934d-0000-4000-8000-000000000014",
+      "position": [
+        2860,
+        300
+      ]
+    },
+    {
+      "name": "Содержимое списка",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.REACHEFFECT_API_URL }}/filters/subid_excl/{{ $json.filter_id }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 1100
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "zaReacheffect001",
+          "name": "ReachEffect API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "id": "efdf32eb-0000-4000-8000-000000000015",
+      "position": [
+        3080,
+        300
+      ]
+    },
+    {
+      "name": "Записать список",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.load_list($1, $2::jsonb) AS result",
+        "options": {
+          "queryReplacement": "={{ [$('Кампании').item.json.campaign_id, JSON.stringify($json)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "a9bdaec0-0000-4000-8000-000000000016",
+      "position": [
+        3300,
+        300
+      ]
+    },
+    {
+      "name": "О воркфлоу",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "parameters": {
+        "content": "## Сбор из ReachEffect\nПоказы и расход по источникам {subid} за сегодня и 3 прошлых дня (в первый раз за 30 дней), карточка кампании, ставки объявлений, дневной бюджет, чёрный список автопилота. Источник в этом списке считается отключённым.\nЕсли REACHEFFECT_CAMPAIGN_IDS пуст, воркфлоу ничего не запрашивает.\nСеть разрешает 60 запросов в минуту, поэтому между запросами пауза 1,1 с.",
+        "width": 560,
+        "height": 260
+      },
+      "id": "32992438-0000-4000-8000-000000000017",
+      "position": [
+        0,
+        40
+      ]
+    }
+  ],
+  "connections": {
+    "Каждый час :17": {
+      "main": [
+        [
+          {
+            "node": "Настройки из .env",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Запустить сейчас": {
+      "main": [
+        [
+          {
+            "node": "Настройки из .env",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Настройки из .env": {
+      "main": [
+        [
+          {
+            "node": "Кампании и дни",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Кампании и дни": {
+      "main": [
+        [
+          {
+            "node": "Есть кампании",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть кампании": {
+      "main": [
+        [
+          {
+            "node": "Расход по источникам",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Расход по источникам": {
+      "main": [
+        [
+          {
+            "node": "Записать расход",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Записать расход": {
+      "main": [
+        [
+          {
+            "node": "Кампании",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Кампании": {
+      "main": [
+        [
+          {
+            "node": "Есть кампания",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть кампания": {
+      "main": [
+        [
+          {
+            "node": "Списки кабинета",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Списки кабинета": {
+      "main": [
+        [
+          {
+            "node": "Найти свой список",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Найти свой список": {
+      "main": [
+        [
+          {
+            "node": "Карточка кампании",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Карточка кампании": {
+      "main": [
+        [
+          {
+            "node": "Объявления и ставки",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Объявления и ставки": {
+      "main": [
+        [
+          {
+            "node": "Загрузка завершена",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Загрузка завершена": {
+      "main": [
+        [
+          {
+            "node": "Есть список",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть список": {
+      "main": [
+        [
+          {
+            "node": "Содержимое списка",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Содержимое списка": {
+      "main": [
+        [
+          {
+            "node": "Записать список",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Moscow",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": false,
+    "executionTimeout": 1500,
+    "errorWorkflow": "zaErrors00000001"
+  },
+  "pinData": {}
+}

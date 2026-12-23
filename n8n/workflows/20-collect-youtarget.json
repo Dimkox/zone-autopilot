@@ -42,7 +42,7 @@
         "operation": "executeQuery",
         "query": "SELECT opt.sync_config($1::jsonb) AS campaigns",
         "options": {
-          "queryReplacement": "={{ [JSON.stringify({campaign_ids: $env.YOUTARGET_CAMPAIGN_IDS, mode: $env.OPTIMIZER_MODE, target_lead: $env.TARGET_LEAD, target_qual: $env.TARGET_QUAL, target_cac: $env.TARGET_CAC, max_cac: $env.MAX_CAC, base_cpm: $env.BASE_CPM, max_cpm: $env.MAX_CPM, holdout_percent: $env.HOLDOUT_PERCENT})] }}"
+          "queryReplacement": "={{ [JSON.stringify({campaign_ids: $env.YOUTARGET_CAMPAIGN_IDS, re_campaign_ids: $env.REACHEFFECT_CAMPAIGN_IDS, mode: $env.OPTIMIZER_MODE, target_lead: $env.TARGET_LEAD, target_qual: $env.TARGET_QUAL, target_cac: $env.TARGET_CAC, max_cac: $env.MAX_CAC, base_cpm: $env.BASE_CPM, max_cpm: $env.MAX_CPM, re_base_cpm: $env.REACHEFFECT_BASE_CPM, re_max_cpm: $env.REACHEFFECT_MAX_CPM, holdout_percent: $env.HOLDOUT_PERCENT})] }}"
         }
       },
       "credentials": {

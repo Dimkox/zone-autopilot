@@ -1,0 +1,138 @@
+\set cfg '{"campaign_ids":"77","re_campaign_ids":"77, 500","base_cpm":"1.5","re_base_cpm":"0.2","max_cpm":"3","re_max_cpm":"0.555","target_lead":"0.69","target_qual":"2.78"}'
+-- ===== настройки
+SELECT t.eq('обе сети одним вызовом', opt.sync_config(:'cfg'), 3);
+SELECT t.eq('номера не сталкиваются', (SELECT string_agg(campaign_id||'='||network||':'||net_id, ' ' ORDER BY campaign_id) FROM opt.campaign_cfg WHERE network<>'other'), '77=youtarget:77 re500=reacheffect:500 re77=reacheffect:77');
+SELECT t.eq('ставка и потолок у каждой сети свои', (SELECT string_agg(base_cpm||'/'||max_cpm, ' ' ORDER BY campaign_id) FROM opt.campaign_cfg WHERE network<>'other'), '1.5/3 0.2/0.55 0.2/0.55');
+SELECT t.eq('единица ставки в ReachEffect известна сразу', (SELECT coeff_scale FROM opt.campaign_cfg WHERE campaign_id='re500'), 1::float8);
+SELECT opt.set_override('off'); SELECT t.eq('рубильник действует на обе сети', (SELECT count(*) FROM opt.campaign_cfg WHERE override_mode='off'), 3::bigint); SELECT opt.set_override('env');
+SELECT opt.sync_config('{"re_campaign_ids":"re500"}'); SELECT t.eq('только ReachEffect; убранное вышло из управления; re в номере не мешает', (SELECT string_agg(campaign_id, ' ' ORDER BY campaign_id) FROM opt.campaign_cfg WHERE network<>'other' AND managed), 're500');
+SELECT t.eq('без своей ставки берётся общая', (SELECT base_cpm FROM opt.campaign_cfg WHERE campaign_id='re500'), 1.5::float8);
+DO $$ BEGIN PERFORM opt.sync_config('{}'); PERFORM t.eq('пустой список', 'прошло'::text, 'ошибка'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('пустой список', 'ошибка'::text, 'ошибка'); END $$;
+DO $$ BEGIN PERFORM opt.sync_config('{"re_campaign_ids":"12a"}'); PERFORM t.eq('ошибка называет свою переменную', ''::text, 'x'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('ошибка называет свою переменную', SQLERRM ~ 'REACHEFFECT_CAMPAIGN_IDS', true); END $$;
+
+-- ===== чей лид
+SELECT opt.sync_config(:'cfg');
+SELECT t.eq('re в номере кампании', opt.campaign_of('re77','abc'), 're77');
+SELECT t.eq('один номер в двух сетях: источник', opt.campaign_of('77','a1b2'), 're77');
+SELECT t.eq('один номер в двух сетях: зона YouTarget', opt.campaign_of('77','12:ab'), '77');
+SELECT t.eq('один номер, зоны нет', opt.campaign_of('77',''), '77');
+SELECT t.eq('номер без re', opt.campaign_of('500','a1b2'), 're500');
+SELECT t.eq('без кампании: YouTarget одна', opt.campaign_of('','12:ab'), '77');
+SELECT t.eq('без кампании: источник ReachEffect не угадываем', opt.campaign_of('','a1b2'), NULL::text);
+SELECT t.eq('чужой номер', opt.campaign_of('999','12:ab'), NULL::text);
+SELECT t.eq('макрос кампании не подставился', opt.campaign_of('{campaign}','12:ab'), '77');
+SELECT opt.ingest('L1','re500','src-A',now(),'lead','c1',now()); SELECT opt.ingest('L2','other','x',now(),'lead','c2',now());
+SELECT t.eq('лид у своей кампании', (SELECT campaign_id||'/'||zone_id FROM opt.click WHERE subid='L1'), 're500/src-A'); SELECT t.eq('слово other не кампания', (SELECT campaign_id FROM opt.click WHERE subid='L2'), 'other');
+SELECT opt.load_visits('re500',current_date-1,'{"rows":[{"z":"src-A","k":"re500","clicks":10,"lp_clicks":2},{"z":"src-B","k":"500","clicks":5,"lp_clicks":1},{"z":"12:ab","k":"","clicks":7,"lp_clicks":7}],"total":3}','z','k');
+SELECT t.eq('визиты у своей кампании', (SELECT string_agg(zone_id||':'||visits, ' ' ORDER BY zone_id) FROM opt.zone_visit WHERE campaign_id='re500'), 'src-A:10 src-B:5');
+
+-- ===== расход
+SELECT t.eq('расход по источникам', opt.load_re_spend('re500',current_date-1,'{"rows":[{"subid":"src-A","views":1000,"clicks":0,"paid":0.2},{"subid":"","views":3000,"paid":4.1},{"subid":"src-B","views":4000,"paid":0.8}],"totals":{"paid":5.1},"total_rows":3}'), 3);
+SELECT t.eq('итог дня', (SELECT spend FROM opt.v_day_spend WHERE campaign_id='re500' AND stat_date=current_date-1), 5.1::float8);
+SELECT t.eq('показы без номера закреплены', (SELECT locked||':'||lock_reason FROM opt.zone_state WHERE campaign_id='re500' AND zone_id=''), 'true:no_source');
+SELECT t.eq('о них сказано один раз', (SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'nosource:re500%' AND body ~ '80%'), 1::bigint);
+SELECT opt.load_re_spend('re77',current_date-1,'{"rows":[],"timezone":"Mars/Base"}'); SELECT opt.load_re_spend('re500',current_date-3,'{"rows":[],"timezone":"America/New_York"}');
+SELECT t.eq('сутки сети: 30 дней в первый раз, потом 4, завтра не спрашиваем', (SELECT string_agg(x, ' ' ORDER BY x) FROM (SELECT campaign_id||':'||count(*)||':'||(max(day)=(now() AT TIME ZONE CASE campaign_id WHEN 're500' THEN 'America/New_York' ELSE 'Europe/Amsterdam' END)::date::text) AS x FROM opt.re_days() GROUP BY campaign_id) q), 're500:30:true re77:30:true');
+UPDATE opt.campaign_cfg SET spend_loaded_at=now() WHERE campaign_id='re77'; SELECT t.eq('потом 4 дня', (SELECT count(*) FROM opt.re_days() WHERE campaign_id='re77'), 4::bigint);
+SELECT t.eq('пустой день, rows=null', opt.load_re_spend('re500',current_date-2,'{"rows":null,"totals":{"paid":0}}'), 0);
+DO $$ BEGIN PERFORM opt.load_re_spend('re500',current_date,'{"error":"x"}'); PERFORM t.eq('ошибка вместо отчёта', 'прошло'::text, 'ошибка'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('ошибка вместо отчёта', 'ошибка'::text, 'ошибка'); END $$;
+
+-- ===== карточка, объявления, ставка
+\set card '{"id":500,"ad_type":11,"selling_type":1,"is_active":true,"is_paused":false,"is_deleted":false,"use_daily_budget":true,"daily_budget":50,"pending_state":0}'
+SELECT opt.load_re_campaign('re500',:'card','{"data":[{"id":1,"isactive":true,"bid_amount":0.2},{"id":2,"isactive":1,"bid_amount":0.2},{"id":3,"isactive":false,"bid_amount":0.9},{"id":4,"isactive":true,"bid_amount":0},{"id":5,"isactive":true,"is_deleted":true,"bid_amount":2}],"meta":{"last_page":1}}');
+SELECT t.eq('ставка, лимит, объявления', (SELECT base_cpm||'/'||day_limit||'/'||net_ads::text||'/'||coalesce(bid_note,'-') FROM opt.campaign_cfg WHERE campaign_id='re500'), '0.2/50/{1,2}/-');
+SELECT opt.load_re_campaign('re500',:'card','{"data":[{"id":1,"isactive":true,"bid_amount":0.2},{"id":2,"isactive":true,"bid_amount":0.5}]}');
+SELECT t.eq('разные ставки: не управляем', (SELECT bid_note||'/'||coalesce(net_ads::text,'-')||'/'||base_cpm FROM opt.campaign_cfg WHERE campaign_id='re500'), 'у объявлений разные ставки, от 0.2 до 0.5/-/0.2');
+SELECT opt.load_re_campaign('re500','{"error":"x"}','{"error":"x"}'); SELECT t.eq('ответа нет: ничего не меняем', (SELECT bid_note ~ 'разные' AND day_limit=50 FROM opt.campaign_cfg WHERE campaign_id='re500'), true);
+SELECT opt.load_re_campaign('re500',replace(replace(:'card','"use_daily_budget":true','"use_daily_budget":false'),'"selling_type":1','"selling_type":2')::jsonb,'{"data":[{"id":1,"isactive":true,"bid_amount":0.2}]}');
+SELECT t.eq('лимит выключен, оплата не CPM', (SELECT day_limit IS NULL AND EXISTS (SELECT 1 FROM opt.outbox WHERE dedupe_key LIKE 'optim:re500%' AND body ~ 'не по CPM') FROM opt.campaign_cfg WHERE campaign_id='re500'), true);
+SELECT t.eq('работает или нет', (SELECT string_agg(coalesce(opt.re_running(j::jsonb)::text,'?'), ' ' ORDER BY o) FROM (VALUES (1,'{"is_paused":false,"is_active":true}'),(2,'{"is_paused":true,"is_active":false}'),(3,'{"is_paused":false,"is_active":true,"is_deleted":true}'),(4,'{"error":"x"}')) v(o,j)), 'true false false ?');
+
+-- ===== решения: только отключение и возврат, без коэффициентов
+DELETE FROM opt.zone_spend WHERE campaign_id='re500'; DELETE FROM opt.campaign_spend; DELETE FROM opt.zone_visit; DELETE FROM opt.click;
+UPDATE opt.campaign_cfg SET quality_through=current_date-1, events_loaded_at=now(), spend_loaded_at=now(), kill_floor=1e9, max_cpm=NULL, created_at=now()-interval '30 days';
+SELECT t.zone('re500','999bg',g,10,16,4) FROM generate_series(1,8) g; SELECT t.zone('re500','weak',3,20,17,4); SELECT t.zone('re500','dead/1',3,6); SELECT t.zone('re500','dead2',3,5.5); SELECT t.zone('re500','dead3',3,5); SELECT t.zone('re500','',2,40,30);
+INSERT INTO opt.zone_state(campaign_id,zone_id,locked,lock_reason) VALUES ('re500','',true,'no_source') ON CONFLICT DO NOTHING;
+SELECT t.eq('лиды без номера источника не поломка', (opt.health('re500')->>'matched')::boolean, true);
+SELECT t.eq('расчёт', opt.daily_run('re500')->>'status', 'done');
+SELECT t.eq('план: отключить три источника, ставки не трогать', (SELECT string_agg(unit_id||':'||action, ' ' ORDER BY unit_id) FROM opt.decision WHERE campaign_id='re500'), 'dead/1:kill dead2:kill dead3:kill');
+SELECT t.eq('чужая сеть решений не берёт', (SELECT count(*) FROM opt.claim_calls()), 0::bigint);
+
+-- ===== применение: первая запись создаёт список, и она одна
+CREATE TEMP TABLE q AS SELECT * FROM opt.claim_calls(100,'reacheffect');
+SELECT t.eq('первая запись одна', (SELECT count(*) FROM q), 1::bigint);
+SELECT t.eq('создание списка только для этой кампании', (SELECT method||' '||path||' '||body::text||' '||coalesce(verify_path,'-') FROM q),
+  'POST /filters {"name": "zone-autopilot 500", "type": "subid_excl", "items": ["dead/1"], "ad_type": 11, "campaign_ids": [500], "campaign_type": "ron"} -');
+SELECT t.eq('список на весь кабинет не подтверждаем', opt.finish_decision((SELECT decision_id FROM q), '{201}', '{"id":9,"name":"zone-autopilot 500","is_active":true,"ad_type":11,"applies_to":"all_campaigns_of_ad_type","campaign_ids":null,"items":["dead/1"]}'), 'retry: чёрный список «zone-autopilot 500» привязан не к этой кампании');
+\set lst '{"id":9,"name":"zone-autopilot 500","type":"subid_excl","is_active":true,"ad_type":11,"applies_to":"listed_campaigns","campaign_ids":["500"],"items":["dead/1"]}'
+UPDATE opt.decision SET claimed_at=NULL WHERE status='queued'; TRUNCATE q; INSERT INTO q SELECT * FROM opt.claim_calls(100,'reacheffect');
+SELECT opt.finish_decision((SELECT decision_id FROM q), '{201}', :'lst') AS r \gset
+SELECT t.eq('подтверждено, номер списка запомнен', :'r'||(SELECT ':'||filter_id||':'||canary_filter||':'||fail_streak FROM opt.campaign_cfg WHERE campaign_id='re500'), 'applied:9:true:0');
+TRUNCATE q; INSERT INTO q SELECT * FROM opt.claim_calls(100,'reacheffect');
+SELECT t.eq('остальные добавляются в список', (SELECT string_agg(method||' '||path||' '||body::text||' '||verify_path, ' | ' ORDER BY decision_id) FROM q), 'POST /filters/subid_excl/9/items {"items": ["dead2"]} /filters/subid_excl/9 | POST /filters/subid_excl/9/items {"items": ["dead3"]} /filters/subid_excl/9');
+SELECT t.eq('источника в списке не оказалось', opt.finish_decision((SELECT min(decision_id) FROM q), '{200}', :'lst') ~ 'enabled=true', true);
+SELECT t.eq('список выключен в кабинете', opt.finish_decision((SELECT max(decision_id) FROM q), '{200}', replace(:'lst','"is_active":true','"is_active":false')::jsonb) ~ 'выключен в кабинете', true);
+UPDATE opt.decision SET claimed_at=NULL WHERE status='queued'; TRUNCATE q; INSERT INTO q SELECT * FROM opt.claim_calls(100,'reacheffect');
+SELECT t.eq('причина отказа сети видна', opt.finish_decision((SELECT min(decision_id) FROM q), '{422}', '{"reply":"type_not_offered"}'), 'retry: HTTP 422: type_not_offered');
+SELECT t.eq('после трёх сбоев пауза в записи', (SELECT breaker_until > now() AND NOT canary_filter FROM opt.campaign_cfg WHERE campaign_id='re500'), true);
+SELECT opt.finish_decision((SELECT max(decision_id) FROM q), '{200}', '{"id":9,"is_active":true,"ad_type":11,"campaign_ids":[500],"items":["DEC"],"items_decoded":["dead3"]}');
+SELECT t.eq('номер совпал в расшифрованном виде', (SELECT state FROM opt.zone_state WHERE campaign_id='re500' AND zone_id='dead3'), 'killed');
+
+-- возврат: удаление из списка, 404 не ошибка
+UPDATE opt.decision SET status='expired' WHERE status='queued'; INSERT INTO opt.decision(campaign_id,unit_id,action,rule,old_weight) VALUES ('re500','dead/1','restore','late_sale',1),('re500','dead3','retest','cooldown',1);
+UPDATE opt.decision SET new_weight=1 WHERE action='retest';
+TRUNCATE q; INSERT INTO q SELECT * FROM opt.claim_calls(100,'reacheffect');
+SELECT t.eq('возврат и перепроверка: один вызов, номер закодирован', (SELECT string_agg(method||' '||path, ' ' ORDER BY decision_id) FROM q), 'DELETE /filters/subid_excl/9/items/dead%2F1 DELETE /filters/subid_excl/9/items/dead3');
+SELECT t.eq('уже нет в списке', opt.finish_decision((SELECT min(decision_id) FROM q), '{404}', '{"id":9,"is_active":true,"ad_type":11,"campaign_ids":[500],"items":null}'), 'applied');
+SELECT opt.finish_decision((SELECT max(decision_id) FROM q), '{200}', '{"id":9,"is_active":true,"ad_type":11,"campaign_ids":[500],"items":[]}') AS r \gset
+SELECT t.eq('перепроверка', :'r'||(SELECT ':'||state||':'||weight FROM opt.zone_state WHERE campaign_id='re500' AND zone_id='dead3'), 'applied:probation:1');
+SELECT t.eq('кодирование адреса', opt.url_enc('a+b/я ~'), 'a%2Bb%2F%D1%8F%20~');
+
+-- ===== ручные правки в кабинете
+UPDATE opt.zone_state SET state='killed', since=now()-interval '2 days' WHERE campaign_id='re500' AND zone_id IN ('dead/1','dead3'); UPDATE opt.decision SET applied_at=now()-interval '2 days', claimed_at=now()-interval '3 days' WHERE campaign_id='re500';
+SELECT t.eq('список прочитан', opt.load_list('re500', replace(:'lst','["dead/1"]','["dead/1","dead3","weak"]')::jsonb), 'ok');
+SELECT t.eq('человек заблокировал сам: закреплено', (SELECT string_agg(z, ' ') FROM opt.lock_manual('re500') z), 'weak');
+SELECT opt.load_list('re500', :'lst'); SELECT t.eq('человек включил обратно: закреплено', (SELECT string_agg(z, ' ') FROM opt.lock_manual('re500') z), 'dead3');
+SELECT opt.load_list('re500', replace(:'lst','"is_active":true','"is_active":false')::jsonb) AS r \gset
+SELECT t.eq('список выключили', :'r'||(SELECT ':'||net_editable FROM opt.campaign_cfg WHERE campaign_id='re500'), 'чёрный список «zone-autopilot 500» выключен в кабинете:false');
+SELECT t.eq('пока он выключен, отметки целы', (SELECT count(*) FROM opt.lock_manual('re500')), 0::bigint);
+SELECT opt.load_list('re500', :'lst'); SELECT t.eq('включили обратно', (SELECT net_editable FROM opt.campaign_cfg WHERE campaign_id='re500'), true);
+SELECT t.eq('список найден по номеру, хоть и переименован', opt.find_list('re500','{"data":[{"id":5,"type":"subid_excl","name":"zone-autopilot 50"},{"id":9,"type":"subid_excl","name":"мой"}]}'), '9');
+SELECT t.eq('кабинет не ответил: список не потерян', opt.find_list('re500','{"error":"x"}'), '9');
+SELECT opt.find_list('re500','{"data":[{"id":5,"type":"subid_excl","name":"zone-autopilot 5001"},{"id":6,"type":"adzone_excl","name":"zone-autopilot 500"}]}') AS r \gset
+SELECT t.eq('список удалён', :'r'||(SELECT ':'||coalesce(filter_id::text,'-') FROM opt.campaign_cfg WHERE campaign_id='re500'), ':-');
+SELECT string_agg(z, ' ') AS r FROM opt.lock_manual('re500') z \gset
+SELECT t.eq('это ручное включение, не спорим', :'r'||(SELECT ':'||count(*) FROM opt.outbox WHERE dedupe_key LIKE 'list_gone:re500%'), 'dead/1:1');
+SELECT t.eq('найден по имени', opt.find_list('re500','{"data":[{"id":12,"type":"subid_excl","name":"zone-autopilot 500"}]}'), '12');
+UPDATE opt.campaign_cfg SET filter_id=NULL, breaker_until=NULL WHERE campaign_id='re500'; INSERT INTO opt.decision(campaign_id,unit_id,action,rule) VALUES ('re500','zz','restore','late_sale'); SELECT opt.claim_calls(100,'reacheffect');
+SELECT t.eq('списка нет: возвращать нечего', (SELECT status FROM opt.decision WHERE unit_id='zz'), 'expired');
+
+-- ===== кампания: остановка, запуск, проверка сетью
+INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule) VALUES ('re500','campaign','re500','pause','tracking_today'); TRUNCATE q; INSERT INTO q SELECT * FROM opt.claim_calls(100,'reacheffect');
+SELECT t.eq('остановка', (SELECT method||' '||path||' '||body::text||' '||verify_path FROM q), 'PATCH /campaigns/ron/500/active {"active": false} /campaigns/ron/500');
+SELECT t.eq('не остановилась', opt.finish_decision((SELECT decision_id FROM q), '{200}', :'card'), 'retry: кампания не остановилась');
+UPDATE opt.decision SET claimed_at=NULL WHERE status='queued'; SELECT opt.claim_calls(100,'reacheffect');
+SELECT opt.finish_decision((SELECT decision_id FROM q), '{200}', '{"is_paused":true,"is_active":false,"pending_state":1}') AS r \gset
+SELECT t.eq('остановлена', :'r'||(SELECT ':'||paused_rule FROM opt.campaign_cfg WHERE campaign_id='re500'), 'applied:tracking_today');
+SELECT opt.request_resume('re500'); TRUNCATE q; INSERT INTO q SELECT * FROM opt.claim_calls(100,'reacheffect');
+SELECT opt.finish_decision((SELECT decision_id FROM q), '{200}', '{"is_paused":false,"is_active":false,"pending_state":3}') AS r \gset
+SELECT t.eq('запуск на проверке у сети: принято, не долбим', :'r'||(SELECT ':'||count(*) FROM opt.outbox WHERE dedupe_key LIKE 'review:re500%'), 'applied:1');
+
+-- ===== ставка кампании
+UPDATE opt.campaign_cfg SET max_cpm=0.55, base_cpm=0.2, net_cpm=0.2, day_limit=500, bid_since=current_date-9, net_ads='{1,2}', bid_note=NULL, target_msg=2 WHERE campaign_id='re500';
+SELECT opt.ramp('re500') ~ '\$0.250' AS r \gset
+SELECT t.eq('повышение в целых центах', :'r'||(SELECT ':'||new_weight FROM opt.decision WHERE campaign_id='re500' AND action='bid' AND status='queued'), 't:0.25');
+UPDATE opt.campaign_cfg SET base_cpm=0.14, net_cpm=0.14 WHERE campaign_id='re500'; SELECT opt.ramp('re500'); SELECT t.eq('округление вниз до цента', (SELECT new_weight FROM opt.decision WHERE campaign_id='re500' AND action='bid' AND status='queued'), 0.17::float8);
+TRUNCATE q; INSERT INTO q SELECT * FROM opt.claim_calls(100,'reacheffect');
+SELECT t.eq('ставка только своим объявлениям', (SELECT method||' '||path||' '||body::text||' '||verify_path FROM q), 'PATCH /campaigns/ron/500/bids {"mode": "set", "value": 0.17, "ad_ids": [1, 2]} /campaigns/ron/500/ads?per_page=100');
+SELECT opt.finish_decision((SELECT decision_id FROM q), '{200}', '{"data":[{"id":1,"isactive":true,"bid_amount":0.17},{"id":2,"isactive":true,"bid_amount":0.17}]}') AS r \gset
+SELECT t.eq('ставка подтверждена', :'r'||(SELECT ':'||base_cpm FROM opt.campaign_cfg WHERE campaign_id='re500'), 'applied:0.17');
+INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,old_weight,new_weight) VALUES ('re500','campaign','bid','bid','ramp',0.17,0.21); UPDATE opt.campaign_cfg SET net_ads=NULL WHERE campaign_id='re500';
+SELECT count(*) AS r FROM opt.claim_calls(100,'reacheffect') \gset
+SELECT t.eq('без номеров объявлений ставку не шлём', :'r'||':'||(SELECT api_response->>'why' FROM opt.decision WHERE action='bid' ORDER BY id DESC LIMIT 1), '0:объявления ещё не прочитаны');
+UPDATE opt.campaign_cfg SET net_ads='{1}', bid_note='у объявлений разные ставки' WHERE campaign_id='re500'; SELECT t.eq('разные ставки: не поднимаем', opt.ramp('re500'), NULL::text);
+
+-- ===== сторож и сводка видят обе сети
+UPDATE opt.campaign_cfg SET spend_loaded_at=now()-interval '5 hours', net_editable=false, net_lock_reason='чёрный список «x» выключен в кабинете' WHERE campaign_id='re500'; DELETE FROM opt.outbox; SELECT opt.watchdog();
+SELECT t.eq('сторож называет сеть', (SELECT count(*) FROM opt.outbox WHERE body ~ 'Кампания re500.*ReachEffect: ' OR body ~ 'Кампания re500: источники не отключаю'), 2::bigint);
+SELECT t.eq('сводка', (SELECT string_agg(campaign_id, ' ' ORDER BY campaign_id) FROM opt.v_campaign_status), '77 re500 re77');

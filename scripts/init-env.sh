@@ -11,7 +11,7 @@ for k in POSTGRES_PASSWORD OPT_DB_PASSWORD N8N_DB_PASSWORD N8N_ENCRYPTION_KEY; d
     sed "s/^$k=$/$k=$v/" .env > .env.tmp && cat .env.tmp > .env && rm .env.tmp
   fi
 done
-echo ".env готов. Осталось заполнить:"
-for k in YOUTARGET_API_TOKEN YOUTARGET_CAMPAIGN_IDS KEITARO_URL KEITARO_API_KEY TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID; do
+echo ".env готов. Осталось заполнить (из YouTarget и ReachEffect достаточно одной сети):"
+for k in YOUTARGET_API_TOKEN YOUTARGET_CAMPAIGN_IDS REACHEFFECT_API_KEY REACHEFFECT_CAMPAIGN_IDS KEITARO_URL KEITARO_API_KEY TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID; do
   grep -q "^$k=$" .env && echo "  $k" || true
 done

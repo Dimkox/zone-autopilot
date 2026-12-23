@@ -1,12 +1,18 @@
-// Проверка ключей и настроек до запуска. Только чтение: ничего не меняет ни в YouTarget, ни в Keitaro.
+// Проверка ключей и настроек до запуска. Только чтение: ничего не меняет ни в рекламных сетях, ни в Keitaro.
 const E = process.env; let bad = 0, warn = 0;
 const say = (l, t) => { if (l === 'НЕТ') bad++; if (l === '!') warn++; console.log(`${l.padEnd(4)} ${t}`); };
 const call = async (url, o = {}) => { const r = await fetch(url, { ...o, signal: AbortSignal.timeout(20000) }); let b = null; try { b = await r.json(); } catch {} return { s: r.status, b }; };
 const safe = async (name, f) => { try { await f(); } catch (e) { say('НЕТ', `${name}: ${e.cause?.code || e.message}`); } };
 const msk = n => new Date(Date.now() + 3 * 36e5 - n * 864e5).toISOString().slice(0, 10);
+const ids = (s, cut) => (s || '').split(',').map(x => x.trim().replace(cut || '', '')).filter(Boolean);
+const NEED = ['account.read', 'stats.read', 'campaigns.read', 'campaigns.toggle', 'creatives.read', 'tracking.read', 'tracking.write'];
 (async () => {
+  const YT = ids(E.YOUTARGET_CAMPAIGN_IDS), RE = ids(E.REACHEFFECT_CAMPAIGN_IDS, /^re/);
+  if (!YT.length && !RE.length) say('НЕТ', 'нет ни одной кампании: заполните YOUTARGET_CAMPAIGN_IDS или REACHEFFECT_CAMPAIGN_IDS');
+  if (E.YOUTARGET_API_TOKEN && !YT.length) say('!', 'YouTarget: ключ есть, а YOUTARGET_CAMPAIGN_IDS пуст. Эта сеть не управляется');
+  if (E.REACHEFFECT_API_KEY && !RE.length) say('!', 'ReachEffect: ключ есть, а REACHEFFECT_CAMPAIGN_IDS пуст. Эта сеть не управляется');
   const yt = { headers: { Authorization: `Token ${E.YOUTARGET_API_TOKEN}` } };
-  for (const id of (E.YOUTARGET_CAMPAIGN_IDS || '').split(',').map(x => x.trim()).filter(Boolean)) await safe(`YouTarget ${id}`, async () => {
+  for (const id of YT) await safe(`YouTarget ${id}`, async () => {
     const c = await call(`${E.YOUTARGET_API_URL}/campaigns/${id}`, yt);
     if (c.s === 401) return say('НЕТ', 'YouTarget: токен не принят (401). Выпустите новый: Настройки → Интеграции → API-токены');
     if (c.s !== 200) return say('НЕТ', `YouTarget: кампания ${id}, ответ ${c.s}. Проверьте токен и ID`);
@@ -25,13 +31,34 @@ const msk = n => new Date(Date.now() + 3 * 36e5 - n * 864e5).toISOString().slice
     const m = {}; for (const i of z.b.items) m[i.coeff] = (m[i.coeff] || 0) + 1; const top = Object.entries(m).sort((a, b) => b[1] - a[1])[0];
     if (top) say(['1', '100'].includes(top[0]) ? 'ок' : '!', `100% ставки в этой сети записывается как ${top[0]}`); else say('!', 'зон пока нет: единица коэффициента определится после первых показов');
   });
+  if (RE.length) await safe('ReachEffect', async () => {
+    const re = p => call(`${E.REACHEFFECT_API_URL}${p}`, { headers: { Authorization: `Bearer ${E.REACHEFFECT_API_KEY}` } }), base = +(E.REACHEFFECT_BASE_CPM || E.BASE_CPM), top = E.REACHEFFECT_MAX_CPM;
+    const k = await re('/account'); if (k.s === 401) return say('НЕТ', 'ReachEffect: ключ не принят (401). Выпустите новый: MyAccount → API access');
+    if (k.s === 403) return say('НЕТ', 'ReachEffect: ответ 403. У ключа нет права account.read или закрыт IP сервера');
+    if (k.s !== 200) return say('НЕТ', `ReachEffect: проверка ключа, ответ ${k.s}`);
+    const has = k.b?.api_key?.scopes, miss = Array.isArray(has) ? [...NEED, ...(top ? ['campaigns.write'] : [])].filter(x => !['*', x, x.replace(/\..*/, '.*')].some(y => has.includes(y))) : []; if (miss.length) say('НЕТ', `ReachEffect: ключу не хватает прав: ${miss.join(', ')}`); else say('ок', 'ReachEffect: ключ принят, прав достаточно');
+    const f = await re('/filters?type=subid_excl'), offered = f.b?.offered_types; if (f.s !== 200) say('НЕТ', `ReachEffect: чёрные списки, ответ ${f.s}`); else if (Array.isArray(offered) && !offered.includes('subid_excl')) say('НЕТ', 'ReachEffect: сеть не даёт создавать списки источников (subid_excl). Отключать их будет нечем, спросите поддержку');
+    for (const id of RE) {
+      const c = await re(`/campaigns/ron/${id}`); if (c.s !== 200) { say('НЕТ', `ReachEffect: кампания ${id}, ответ ${c.s}. Проверьте номер`); continue; }
+      const a = await re(`/campaigns/ron/${id}/ads?per_page=100`), on = (a.b?.data || []).filter(x => x.isactive && !x.is_deleted && x.bid_amount > 0), b = [...new Set(on.map(x => x.bid_amount))];
+      say('ок', `ReachEffect: кампания ${id}, ставка ${b.join(' и ') || '—'}, ${c.b.is_paused ? 'остановлена' : 'включена'}`);
+      if (c.b.ad_type !== 11) say('!', `кампания ${id}: формат не popunder (${c.b.ad_type_label || c.b.ad_type})`);
+      if (c.b.selling_type !== 1) say('НЕТ', `кампания ${id}: оплата не по CPM. SmartCPA и другие модели сами меняют ставку, поставьте CPM`);
+      if (a.s !== 200) say('НЕТ', `кампания ${id}: объявления, ответ ${a.s}`); else if (!b.length) say('!', `кампания ${id}: нет работающих объявлений со ставкой`);
+      else if (b.length > 1) say('!', `кампания ${id}: у объявлений разные ставки. Источники чистить буду, ставку менять нет`);
+      else { const r = b[0] / base; if (!(r >= 0.2 && r <= 5)) say('НЕТ', `кампания ${id}: ставка ${b[0]} не похожа на REACHEFFECT_BASE_CPM=${base}. Впишите в .env ставку в долларах`); }
+      const d = c.b.use_daily_budget ? +c.b.daily_budget : 0; if (!(d > 0)) say('!', `кампания ${id}: дневного бюджета нет. Поставьте его в кабинете: резкий расход ограничивает только он`);
+      if (top) { if (!(+top >= Math.max(...b, 0))) say('НЕТ', `кампания ${id}: REACHEFFECT_MAX_CPM=${top} ниже нынешней ставки ${b}. Поднимите потолок или оставьте его пустым`); else if (d > 0) say('ок', `ставку поднимаю сам до ${top}, дневной бюджет ${d}`); }
+    }
+  });
   await safe('Keitaro', async () => {
     const zp = E.KEITARO_ZONE_PARAM || 'sub_id_1', cp = E.KEITARO_CAMPAIGN_PARAM || 'sub_id_2';
     const v = await call(`${E.KEITARO_URL.replace(/\/+$/, '')}/admin_api/v1/report/build`, { method: 'POST', headers: { 'Api-Key': E.KEITARO_API_KEY, 'content-type': 'application/json' },
       body: JSON.stringify({ range: { from: msk(7), to: msk(0), timezone: 'Europe/Moscow' }, metrics: ['clicks', 'lp_clicks', 'bots'], grouping: [zp, cp], sort: [{ name: 'clicks', order: 'DESC' }], limit: 1000, offset: 0 }) });
-    const vr = (Array.isArray(v.b?.rows) ? v.b.rows : []).filter(r => /^\d+(:|%3A)/i.test(r[zp] || '')), sum = f => vr.reduce((a, r) => a + +(r[f] || 0), 0);
+    const ours = r => /^\d+(:|%3A)/i.test(r[zp] || '') || (RE.includes(String(r[cp] || '').replace(/^re/, '')) && RE.length > 0);
+    const vr = (Array.isArray(v.b?.rows) ? v.b.rows : []).filter(ours), sum = f => vr.reduce((a, r) => a + +(r[f] || 0), 0);
     if (v.s !== 200 || !Array.isArray(v.b?.rows)) say('!', `Keitaro: отчёт по кликам ленда, ответ ${v.s}. Запуску не мешает, но мусорные зоны будут отсеиваться медленнее`);
-    else if (!vr.length) say('!', 'Keitaro: визитов из зон YouTarget за 7 дней нет');
+    else if (!vr.length) say('!', 'Keitaro: визитов с кампаний автопилота за 7 дней нет');
     else say(sum('lp_clicks') ? 'ок' : '!', `Keitaro: визитов из зон ${sum('clicks')}, кликов с ленда ${sum('lp_clicks')}${sum('lp_clicks') ? '' : '. Кнопка ведёт в бота мимо Keitaro: проверьте, что в ней {offer}'}`);
     const k = await call(`${E.KEITARO_URL.replace(/\/+$/, '')}/admin_api/v1/conversions/log`, { method: 'POST', headers: { 'Api-Key': E.KEITARO_API_KEY, 'content-type': 'application/json' },
       body: JSON.stringify({ range: { from: msk(30), to: msk(0), timezone: 'Europe/Moscow' }, columns: ['conversion_id', 'sub_id', 'status', 'click_datetime', 'postback_datetime', 'revenue', zp, cp], sort: [{ name: 'postback_datetime', order: 'DESC' }], limit: 500, offset: 0 }) });
@@ -40,7 +67,8 @@ const msk = n => new Date(Date.now() + 3 * 36e5 - n * 864e5).toISOString().slice
     const miss = ['sub_id', 'status', 'click_datetime', 'postback_datetime', 'conversion_id'].filter(c => rows.every(r => r[c] === undefined)); if (miss.length) say('НЕТ', `Keitaro не вернул колонки: ${miss.join(', ')}`);
     const known = ['lead', 'reg', 'registration', 'reject', 'rejected', 'sale', 'trash'], st = {}; for (const r of rows) st[r.status] = (st[r.status] || 0) + 1;
     for (const [s, n] of Object.entries(st)) say(known.includes(String(s).toLowerCase()) ? 'ок' : 'НЕТ', `статус «${s}»: ${n}${known.includes(String(s).toLowerCase()) ? '' : ', неизвестен. Добавьте его в opt.status_map'}`);
-    const pop = rows.filter(r => /^\d+(:|%3A)/i.test(r[zp] || '')); say(pop.length ? 'ок' : '!', `зона YouTarget в ${zp}: у ${pop.length} из ${rows.length}`);
+    const pop = rows.filter(r => /^\d+(:|%3A)/i.test(r[zp] || '')); if (YT.length) say(pop.length ? 'ок' : '!', `зона YouTarget в ${zp}: у ${pop.length} из ${rows.length}`);
+    if (RE.length) { const own = rows.filter(r => RE.includes(String(r[cp] || '').replace(/^re/, '')) && !pop.includes(r)), src = own.filter(r => r[zp]).length; say(own.length && src ? 'ок' : '!', `лидов ReachEffect по номеру кампании в ${cp}: ${own.length}, из них с источником в ${zp}: ${src}${own.length ? '' : '. Без номера кампании лиды этой сети не опознать: в ссылке нужен re{campaignid}'}`); }
     if (pop.length) { const camp = pop.filter(r => r[cp]).length; say(camp ? 'ок' : '!', `ID кампании в ${cp}: у ${camp} из ${pop.length}${camp ? '' : '. С одной кампанией это не мешает'}`); }
     const p = (n, f) => rows.filter(r => f(String(r.status).toLowerCase())).length; const regs = new Set(rows.filter(r => /^reg/.test(r.status)).map(r => r.sub_id)), leads = new Set(rows.filter(r => r.status === 'lead').map(r => r.sub_id));
     const lost = [...regs].filter(x => !leads.has(x)).length; if (lost) say('!', `у ${lost} квалификаций нет отдельного лида в Keitaro: выгрузка перезаписывает старт диалога. Автопилот восстановит его сам, но отчёты Keitaro занижены`);

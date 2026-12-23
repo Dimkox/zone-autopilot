@@ -22,9 +22,13 @@ x-n8n: &n8n
     OPT_DB_NAME: optimizer
     OPT_DB_USER: optimizer
     OPT_DB_PASSWORD: ${OPT_DB_PASSWORD:?запустите make init}
-    YOUTARGET_API_URL: ${YOUTARGET_API_URL:?}
-    YOUTARGET_API_TOKEN: ${YOUTARGET_API_TOKEN:?заполните YOUTARGET_API_TOKEN в .env}
-    YOUTARGET_CAMPAIGN_IDS: ${YOUTARGET_CAMPAIGN_IDS:?заполните YOUTARGET_CAMPAIGN_IDS в .env}
+    # сетей две, нужна хотя бы одна: это проверяет preflight.js
+    YOUTARGET_API_URL: ${YOUTARGET_API_URL:-https://advert-cabinet.youtarget.com/api/v2}
+    YOUTARGET_API_TOKEN: ${YOUTARGET_API_TOKEN:-}
+    YOUTARGET_CAMPAIGN_IDS: ${YOUTARGET_CAMPAIGN_IDS:-}
+    REACHEFFECT_API_URL: ${REACHEFFECT_API_URL:-https://panel.reacheffect.com/api/v1}
+    REACHEFFECT_API_KEY: ${REACHEFFECT_API_KEY:-}
+    REACHEFFECT_CAMPAIGN_IDS: ${REACHEFFECT_CAMPAIGN_IDS:-}
     KEITARO_URL: ${KEITARO_URL:?заполните KEITARO_URL в .env}
     KEITARO_API_KEY: ${KEITARO_API_KEY:?заполните KEITARO_API_KEY в .env}
     KEITARO_ZONE_PARAM: ${KEITARO_ZONE_PARAM:-sub_id_1}
@@ -40,6 +44,8 @@ x-n8n: &n8n
     TARGET_QUAL: ${TARGET_QUAL:-2.78}
     BASE_CPM: ${BASE_CPM:-1.5}
     MAX_CPM: ${MAX_CPM:-}
+    REACHEFFECT_BASE_CPM: ${REACHEFFECT_BASE_CPM:-}
+    REACHEFFECT_MAX_CPM: ${REACHEFFECT_MAX_CPM:-}
     HOLDOUT_PERCENT: ${HOLDOUT_PERCENT:-0}
   volumes: [n8n_data:/home/node/.n8n, ./n8n:/project/n8n:ro, ./scripts:/project/scripts:ro]
 

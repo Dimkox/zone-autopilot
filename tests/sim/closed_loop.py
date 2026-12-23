@@ -4,7 +4,7 @@
 Мир придуманный (разброс качества зон задан допущением), код настоящий. Сравнивать варианты можно,
 прогнозировать выручку нельзя. Нужны numpy и psycopg2, подключение берётся из PG*-переменных.
   python3 tests/sim/closed_loop.py [прогонов] [бюджет в день]
-KINDS: autopilot судит только по лидам, «autopilot+клики» видит ещё клики ленда, «+ставка» поднимает ставку до MAX_CPM.
+KINDS: autopilot судит только по лидам, «autopilot ReachEffect» умеет только отключать и возвращать (ставок по источникам там нет), «autopilot+клики» видит ещё клики ленда, «+ставка» поднимает ставку до MAX_CPM.
 SILENT: доля мусорных зон, которые не кликают вовсе. Остальные мусорные кликают как живые, но не пишут боту.
 """
 import math, os, sys, subprocess, numpy as np, psycopg2
@@ -42,6 +42,8 @@ def simulate(kind, S, market, stock, seed):
         cn = psycopg2.connect(dbname=DB); cn.autocommit = True; cur = cn.cursor()
         cur.execute("TRUNCATE opt.zone_spend, opt.click, opt.event, opt.qual_log, opt.zone_state, opt.decision, opt.run, opt.outbox, opt.target_log, opt.zone_net, opt.campaign_cfg CASCADE")
         cur.execute("INSERT INTO opt.campaign_cfg(campaign_id,initial_msg,initial_qual,coeff_scale,net_editable) VALUES ('1',0.69,2.78,1,true)")
+        re = 'ReachEffect' in kind; net = 'reacheffect' if re else 'youtarget'
+        if re: cur.execute("UPDATE opt.campaign_cfg SET network='reacheffect', net_ads='{1}', canary_coeff=true")
         if ramp: cur.execute("UPDATE opt.campaign_cfg SET max_cpm=%s, day_limit=%s, bid_since=current_date", (TOP, B))
     n = 0
     for d in range(D):
@@ -76,9 +78,17 @@ def simulate(kind, S, market, stock, seed):
         if d in (3, 10, 20): cur.execute("ANALYZE")
         cur.execute("SELECT opt.set_quality_through('1',current_date-2), opt.daily_run('1')")
         while True:                                       # применение: сеть отвечает честно
-            cur.execute("SELECT decision_id, array_agg(body ORDER BY seq) FROM opt.claim_calls() GROUP BY 1 ORDER BY 1"); r = cur.fetchall()
+            cur.execute("SELECT decision_id, array_agg(body ORDER BY seq), min(method||' '||path) FROM opt.claim_calls(100,%s) GROUP BY 1 ORDER BY 1", (net,)); r = cur.fetchall()
             if not r: break
-            for did, bodies in r:
+            for did, bodies, call in r:
+                if re:                                    # чёрный список один, поэтому контрольное чтение видит его целиком
+                    b = bodies[0]
+                    if 'value' in b: cpm = float(b['value'])/1.5; ver = {'data': [{'id': 1, 'isactive': True, 'bid_amount': b['value']}]}
+                    elif 'active' in b: paused = d+1; ver = {'is_paused': True, 'is_active': False}
+                    else:
+                        z = b['items'][0] if 'items' in b else call.split('/')[-1].replace('%3A', ':'); on[int(z.split(':')[1])] = 'items' not in b
+                        ver = {'id': 9, 'is_active': True, 'ad_type': 11, 'campaign_ids': [1], 'items': [zid[i] for i in range(Z) if not on[i]]}
+                    cur.execute("SELECT opt.finish_decision(%s, '{200}', %s)", (did, psycopg2.extras.Json(ver))); assert cur.fetchone()[0] == 'applied'; continue
                 zone = bodies[0].get('zone_id')
                 if 'cost' in bodies[0]: cpm = float(bodies[0]['cost'])/1.5; ver = {'cost': bodies[0]['cost']}
                 elif zone is None: paused = d+1; ver = {'is_running': False}
