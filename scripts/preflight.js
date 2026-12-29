@@ -24,6 +24,10 @@ const NEED = ['account.read', 'stats.read', 'campaigns.read', 'campaigns.toggle'
   if (TS.length) {
     if (!E.TRAFFICSTARS_REFRESH_TOKEN) say('НЕТ', 'TrafficStars: заданы TRAFFICSTARS_CAMPAIGN_IDS, но TRAFFICSTARS_REFRESH_TOKEN пуст');
     else say('ок', `TrafficStars: токен задан, кампаний ${TS.length} (${TS.join(', ')}), режим только чтение (ротация refresh_token в БД)`);
+    // Флаги ограничений креативов из последнего почасового снимка в базе. Строку готовит opt.ts_flags_line() и передаёт scripts/up.sh;
+    // сам preflight токен не трогает: токен ротируется при каждом обновлении
+    const fl = (E.TS_FLAGS_SUMMARY || '').trim();
+    say('ок', fl || 'TrafficStars: флаги ограничений креативов ещё не собраны (появятся после первого почасового сбора)');
   }
   const yt = { headers: { Authorization: `Token ${E.YOUTARGET_API_TOKEN}` } };
   for (const id of YT) await safe(`YouTarget ${id}`, async () => {

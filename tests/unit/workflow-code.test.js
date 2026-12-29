@@ -288,7 +288,51 @@ test('40, TrafficStars: выражения параметров собирают
   assert.deepEqual(save({ access_token: 'a2', expires_in: null }), ['a2', '', 86400, 'seed', 'r1']);
   assert.deepEqual(save({ access_token: 'a2' }, {}), ['a2', '', 86400, '', 'r1']);
   assert.match(node(workflow('26-collect-trafficstars.json'), 'ts-save-tok').parameters.query, /opt\.save_net_token\('trafficstars', \$1, \$2, \$3::int, \$4, \$5\) AS access_token/);
-  assert.match(node(workflow('26-collect-trafficstars.json'), 'ts-token-ready').parameters.jsCode, /\$input\.first\(\)\?\.json\?\.access_token/);
+    assert.match(node(workflow('26-collect-trafficstars.json'), 'ts-token-ready').parameters.jsCode, /\$input\.first\(\)\?\.json\?\.access_token/);
+});
+
+// ===== 26: флаги ограничений креативов =====
+test('26: флаги читаются в конце, после отметки расхода; в TrafficStars только GET, кроме обновления токена', () => {
+  const wf = workflow('26-collect-trafficstars.json');
+  assert.deepEqual(next(wf, 'Загрузка завершена'), ['Кампании для флагов']);
+  assert.deepEqual(next(wf, 'Кампании для флагов'), ['Флаги ограничений креативов']);
+  assert.deepEqual(next(wf, 'Флаги ограничений креативов'), ['Записать флаги креативов']);
+  assert.equal(wf.connections['Записать флаги креативов'], undefined, 'запись флагов — последний узел');
+  assert.equal(node(wf, 'ts-fl-camps').parameters.query, node(wf, 'ts-camps').parameters.query, 'те же кампании, что и у расхода');
+  assert.equal(node(wf, 'ts-fl-save').parameters.query, 'SELECT opt.load_ts_banner_flags($1, $2::jsonb) AS banners');
+  for (const n of wf.nodes) {
+    if (n.type === 'n8n-nodes-base.httpRequest') {
+      if (/auth\/token/.test(n.parameters.url)) assert.equal(n.parameters.method, 'POST', n.name + ': обновление токена');
+      else assert.equal(n.parameters.method, 'GET', n.name);
+    }
+    if (n.parameters && n.parameters.jsCode) assert.doesNotMatch(n.parameters.jsCode, /method:\s*'(POST|PUT|PATCH|DELETE)'/, n.name);
+  }
+});
+
+test('26: запрос флагов — GET /v2/banners кампании с токеном из узла «Актуальный токен»; ответ уходит в SQL как есть', async () => {
+  const code = node(workflow('26-collect-trafficstars.json'), 'ts-fl-read').parameters.jsCode;
+  assert.match(code, /const deadline = Date\.now\(\) \+ 230000/, 'бюджет времени узла');
+  const camps = [{ json: { campaign_id: 'ts1723313', net_id: '1723313' } }, { json: { campaign_id: 'ts1723362', net_id: '1723362' } }];
+  const body = { count: 1, page: 1, page_count: 1, page_size: 100, response: [{ id: 8800908, status: 'running', approved: 'approved', limitations_flags: [334, 47] }] };
+  const s500 = { statusCode: 500, body: { detail: 'x' } };
+  const token = { 'Актуальный токен': [{ json: { access_token: 'at-1' } }] };
+  const r = await run(code, { items: camps, env: { TRAFFICSTARS_API_URL: 'http://ts.test/' }, nodes: token, http: [ok(body), s500, s500, s500] });
+  // каждый вызов записывается, в том числе повторы: у второй кампании три попытки
+  const u = id => 'http://ts.test/v2/banners?campaign_id=' + id + '&size=100';
+  assert.deepEqual(r.calls.map(c => [c.method, c.url, c.headers.Authorization]),
+    [['GET', u(1723313), 'Bearer at-1'], ['GET', u(1723362), 'Bearer at-1'], ['GET', u(1723362), 'Bearer at-1'], ['GET', u(1723362), 'Bearer at-1']]);
+  assert.deepEqual(r.out.map(x => x.json), [
+    { campaign_id: 'ts1723313', statusCode: 200, body, error: '' },
+    { campaign_id: 'ts1723362', statusCode: 500, body: { detail: 'x' }, error: '' }]);
+  assert.ok(r.waits.length >= r.calls.length && r.waits.every(w => w >= 300), 'пауза перед каждым запросом');
+  // сетевая ошибка: три попытки, SQL получает текст ошибки и пустой ответ
+  const e = Object.assign(new Error('timeout of 20000ms exceeded'), { code: 'ECONNABORTED' });
+  const r2 = await run(code, { items: [camps[0]], env: {}, nodes: token, http: [e, e, e] });
+  assert.equal(r2.calls.length, 3);
+  assert.deepEqual(r2.out[0].json, { campaign_id: 'ts1723313', statusCode: null, body: null, error: '3 попытки: timeout of 20000ms exceeded' });
+  const [a, b] = expression('26-collect-trafficstars.json', 'ts-fl-save')(r.out[0].json, null);
+  assert.equal(a, 'ts1723313');
+  assert.deepEqual(JSON.parse(b), r.out[0].json);
 });
 
 // ===== Настройки исполнений =====
