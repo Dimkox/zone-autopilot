@@ -6,7 +6,7 @@
     "executionOrder": "v1",
     "timezone": "Europe/Moscow",
     "saveDataSuccessExecution": "none",
-    "saveDataErrorExecution": "all",
+    "saveDataErrorExecution": "none",
     "saveManualExecutions": false,
     "executionTimeout": 1500,
     "errorWorkflow": "zaErrors00000001"
@@ -365,32 +365,14 @@
     {
       "id": "ts-card-http",
       "name": "Карточка кампании",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
       "position": [
         2880,
         80
       ],
       "parameters": {
-        "method": "GET",
-        "url": "={{ ($env.TRAFFICSTARS_API_URL || 'https://api.trafficstars.com').replace(/\\/+$/, '') }}/v1.1/campaigns/{{ $json.net_id }}",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-              "name": "Authorization",
-              "value": "=Bearer {{ $('Актуальный токен').first().json.access_token }}"
-            }
-          ]
-        },
-        "options": {
-          "timeout": 20000,
-          "response": {
-            "response": {
-              "fullResponse": true
-            }
-          }
-        }
+        "jsCode": "// Только чтение: GET /v1.1/campaigns/{id} = карточка кампании (ставка, статус, дневной лимит).\n// Пауза 300 мс перед запросом. Сетевая ошибка, 429 и 5xx: до трёх попыток с паузой.\n// На каждую кампанию ровно один элемент, даже если карточка не прочиталась: из-за одной карточки «Загрузка завершена»\n// не должна оставлять расход «не загруженным» (29.12.2026: таймауты по одной кампании останавливали сбор целиком)\nconst base = ($env.TRAFFICSTARS_API_URL || 'https://api.trafficstars.com').replace(/\\/+$/, '');\nconst token = $('Актуальный токен').first().json.access_token;\nconst headers = { Authorization: 'Bearer ' + token, Accept: 'application/json' };\nconst sleep = ms => new Promise(r => setTimeout(r, ms));\nasync function call(method, url, body) {\n  for (let attempt = 1; ; attempt++) {\n    await sleep(300);\n    try {\n      const resp = await this.helpers.httpRequest({ method, url, headers, body, json: true, timeout: 20000, returnFullResponse: true, ignoreHttpStatusErrors: true });\n      if (!resp || typeof resp.statusCode !== 'number') throw new Error('пустой ответ');\n      if ((resp.statusCode === 429 || resp.statusCode >= 500) && attempt < 3) { await sleep(1000 * attempt); continue; }\n      return { status: resp.statusCode, body: resp.body };\n    } catch (e) {\n      if (attempt >= 3) throw e;\n      await sleep(1000 * attempt);\n    }\n  }\n}\nconst out = [];\nfor (const it of $input.all()) {\n  const { campaign_id, net_id } = it.json;\n  let ok = false, body = null, why = '';\n  try {\n    const r = await call.call(this, 'GET', base + '/v1.1/campaigns/' + encodeURIComponent(net_id));\n    if (r.status >= 200 && r.status <= 299) { ok = true; body = r.body; } else why = 'HTTP ' + r.status;\n  } catch (e) { why = String((e && (e.message || e.description)) || e).slice(0, 200); }\n  out.push({ json: { campaign_id, net_id, ok, body, why } });\n}\nreturn out;\n"
       }
     },
     {
@@ -410,9 +392,9 @@
       },
       "parameters": {
         "operation": "executeQuery",
-        "query": "SELECT opt.load_ts_campaign($1, $2::jsonb), opt.mark_spend_loaded($1)",
+        "query": "SELECT CASE WHEN $2::boolean THEN opt.load_ts_campaign($1, $3::jsonb) END,\n       CASE WHEN $2::boolean THEN NULL ELSE opt.notify('warn', 'tscard:' || $1 || ':' || current_date,\n         format('TrafficStars, кампания %s: карточка не прочитана после трёх попыток (%s). Расход записан, ставка и статус кампании не обновлены.', $1, $4)) END,\n       opt.mark_spend_loaded($1)",
         "options": {
-          "queryReplacement": "={{ [$('Кампании').item.json.campaign_id, JSON.stringify($json.body ?? {})] }}"
+          "queryReplacement": "={{ [$json.campaign_id, $json.ok, JSON.stringify($json.body ?? {}), $json.why] }}"
         }
       }
     },
@@ -428,7 +410,7 @@
       "parameters": {
         "width": 520,
         "height": 150,
-        "content": "## Сбор TrafficStars (только чтение)\nКэширует access_token (TTL 24ч) и сохраняет ротированный refresh_token в opt.net_token.\nЧитает расход по площадкам (/v1.1/advertiser/custom/report/by-spot) и карточку кампании (/v1.1/campaigns/{id}).\nЗаписи в TrafficStars (ставки, паузы, исключения) здесь нет."
+        "content": "## Сбор TrafficStars (только чтение)\nКэширует access_token (TTL 24ч) и сохраняет ротированный refresh_token в opt.net_token.\nЧитает расход по площадкам (/v1.1/advertiser/custom/report/by-spot) и карточку кампании (/v1.1/campaigns/{id}).\nКарточка: до трёх попыток; непрочитанная карточка не мешает отметить расход загруженным (сообщение warn раз в день).\nЗаписи в TrafficStars (ставки, паузы, исключения) здесь нет."
       }
     }
   ],

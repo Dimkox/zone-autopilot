@@ -1,0 +1,192 @@
+'use strict';
+// Код узлов Code из файлов воркфлоу выполняется здесь с подставными $input, $env, $('узел') и this.helpers.httpRequest.
+// Так проверяется тот код, который работает в n8n, а не его копия в scripts/
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const workflow = name => require(`../../n8n/workflows/${name}`);
+const node = (wf, id) => {
+  const n = wf.nodes.find(x => x.id === id);
+  assert.ok(n, `узел ${id} есть в воркфлоу`);
+  return n;
+};
+
+// Запускает jsCode узла. http — последовательность ответов: значение, {status, body} или Error.
+async function run(jsCode, { items, env = {}, nodes = {}, http = [] }) {
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const fn = new AsyncFunction('$input', '$env', '$', 'setTimeout', jsCode);
+  const waits = [];
+  const calls = [];
+  const client = {
+    helpers: {
+      httpRequest: async opts => {
+        calls.push(opts);
+        const next = http.shift();
+        if (next === undefined) throw new Error('лишний запрос: ' + opts.url);
+        if (next instanceof Error) throw next;
+        return next;
+      },
+    },
+  };
+  const out = await fn.call(
+    client,
+    { all: () => items, first: () => items[0] },
+    env,
+    name => {
+      const known = nodes[name] || items;
+      return { all: () => known, first: () => known[0], item: { json: items[0].json } };
+    },
+    (fn2, ms) => {
+      waits.push(ms);
+      return setTimeout(fn2, 0);
+    }
+  );
+  return { out, calls, waits };
+}
+const ok = body => ({ statusCode: 200, body });
+const camps = [{ json: { campaign_id: 'kd985197', net_id: '985197' } }, { json: { campaign_id: 'kd777', net_id: '777' } }];
+
+// ===== Kadam: карточка кампании =====
+test('Kadam: карточка читается, на кампанию один элемент', async () => {
+  const code = node(workflow('27-collect-kadam.json'), 'kd-card').parameters.jsCode;
+  const r = await run(code, { items: camps, env: { KADAM_API_KEY: 'k', KADAM_API_URL: 'http://kadam.test/api/v1/' }, http: [ok({ data: { status: 10 } }), ok({ data: { status: 10 } })] });
+  assert.deepEqual(r.out.map(x => [x.json.campaign_id, x.json.ok, x.json.why]), [['kd985197', true, ''], ['kd777', true, '']]);
+  assert.equal(r.out[0].json.body.data.status, 10);
+  assert.deepEqual(r.calls.map(c => c.url), ['http://kadam.test/api/v1/campaigns/985197', 'http://kadam.test/api/v1/campaigns/777']);
+  assert.equal(r.calls[0].headers.Authorization, 'Bearer k');
+  assert.ok(r.waits.length >= r.calls.length && r.waits.every(w => w >= 300), 'пауза перед каждым запросом');
+});
+
+test('Kadam: таймаут на кампании не теряет кампанию, помечает карточку непрочитанной', async () => {
+  const code = node(workflow('27-collect-kadam.json'), 'kd-card').parameters.jsCode;
+  const e = Object.assign(new Error('The connection was aborted'), { code: 'ECONNABORTED' });
+  const r = await run(code, { items: camps, env: { KADAM_API_KEY: 'k' }, http: [e, e, e, ok({ data: { status: 10 } })] });
+  assert.deepEqual(r.out.map(x => [x.json.campaign_id, x.json.ok]), [['kd985197', false], ['kd777', true]]);
+  assert.equal(r.out[0].json.body, null);
+  assert.match(r.out[0].json.why, /connection was aborted/);
+  assert.equal(r.calls.length, 4, 'три попытки по первой кампании, одна по второй');
+});
+
+test('Kadam: 4xx не повторяем, 429 и 5xx повторяем до трёх раз', async () => {
+  const code = node(workflow('27-collect-kadam.json'), 'kd-card').parameters.jsCode;
+  const one = [{ json: camps[0].json }];
+  const notFound = await run(code, { items: one, env: {}, http: [{ statusCode: 404, body: { error: 'x' } }] });
+  assert.equal(notFound.calls.length, 1);
+  assert.deepEqual([notFound.out[0].json.ok, notFound.out[0].json.why], [false, 'HTTP 404']);
+  const limited = await run(code, { items: one, env: {}, http: [{ statusCode: 429, body: '' }, { statusCode: 429, body: '' }, ok({ id: 1 })] });
+  assert.equal(limited.calls.length, 3);
+  assert.equal(limited.out[0].json.ok, true);
+  const broken = await run(code, { items: one, env: {}, http: [{ statusCode: 503, body: '' }, { statusCode: 503, body: '' }, { statusCode: 503, body: '' }] });
+  assert.equal(broken.calls.length, 3);
+  assert.equal(broken.out[0].json.why, 'HTTP 503');
+});
+
+// ===== Kadam: расход по площадкам =====
+const sitesCode = () => node(workflow('27-collect-kadam.json'), 'kd-sites').parameters.jsCode;
+const sitesCtx = http => ({ items: [{ json: { campaign_id: 'kd985197', net_id: '985197', day: '2026-12-28' } }], env: { KADAM_API_KEY: 'k' }, nodes: { 'Профиль аккаунта': [{ json: { tz_offset: 3, tz_name: 'Etc/GMT-3' } }] }, http });
+
+test('Kadam: страницы расхода склеиваются, фильтры и пауза на месте', async () => {
+  const r = await run(sitesCode(), sitesCtx([ok({ success: true, data: { rows: [{ macrosId: '1' }], isHasNextPage: true } }), ok({ success: true, data: { rows: [{ macrosId: '2' }], isHasNextPage: false } })]));
+  assert.deepEqual(r.out[0].json, { campaign_id: 'kd985197', day: '2026-12-28', body: { data: { rows: [{ macrosId: '1' }, { macrosId: '2' }], isHasNextPage: false } } });
+  assert.deepEqual(r.calls.map(c => c.body.page), [1, 2]);
+  assert.deepEqual(r.calls[0].body.filters, { campaignIds: [985197], dateFrom: '2026-12-28', dateTo: '2026-12-28', timezone: 3 });
+  assert.ok(r.waits.length >= r.calls.length && r.waits.every(w => w >= 300), 'пауза перед каждым запросом');
+});
+
+test('Kadam: сетевая ошибка повторяется, затем отчёт читается', async () => {
+  const r = await run(sitesCode(), sitesCtx([new Error('ECONNRESET'), ok({ success: true, data: { rows: [], isHasNextPage: false } })]));
+  assert.equal(r.calls.length, 2);
+  assert.equal(r.out[0].json.body.data.rows.length, 0);
+});
+
+test('Kadam: ответ без JSON или с ошибкой останавливает загрузку, а не пишет нулевой расход', async () => {
+  await assert.rejects(run(sitesCode(), sitesCtx([ok('<html>login</html>')])), /ответ не JSON/);
+  await assert.rejects(run(sitesCode(), sitesCtx([{ statusCode: 200, body: '' }])), /ответ не JSON/);
+  await assert.rejects(run(sitesCode(), sitesCtx([ok({ success: false, msg: ['bad'] })])), /Kadam stats\/sites 985197 2026-12-28.*bad/);
+  await assert.rejects(run(sitesCode(), sitesCtx([{ statusCode: 403, body: { error: 'no' } }])), /HTTP 403/);
+  await assert.rejects(run(sitesCode(), sitesCtx([ok({ success: true, data: { rows: 'oops' } })])), /rows не массив/);
+});
+
+// ===== Binom: журнал конверсий =====
+const binomCode = () => node(workflow('10-collect-binom.json'), 'zaBinom-normc').parameters.jsCode;
+const binomEnv = { BINOM_ZONE_TOKEN: 'token_1', BINOM_CAMPAIGN_TOKEN: 'token_2', BINOM_CAMPAIGN_MAP: '1855:86690' };
+const binom = async (json, http) => run(binomCode(), { items: [{ json }], env: binomEnv, http });
+
+test('Binom: строки журнала нормализуются как раньше, пустой журнал это пустой список', async () => {
+  const rows = [
+    { id: 1, click_id: 'c1', status: 'REG', t1: '10:20', campaign_id: 1855, payout: '1.5', click_time: '2026-12-28 10:00:00' },
+    { clickid: 'c2', tokens: { token_1: 'zone9' } },
+  ];
+  const r = await binom(rows);
+  assert.deepEqual(r.out[0].json.rows.map(x => [x.conversion_id, x.sub_id, x.status, x.token_1, x.token_2]), [['1', 'c1', 'reg', '10:20', '86690'], ['c2:lead:', 'c2', 'lead', 'zone9', '']]);
+  for (const empty of [[], {}]) assert.deepEqual((await binom(empty)).out[0].json.rows, []);
+});
+
+test('Binom: строка без номера клика пропускается, остальные записываются', async () => {
+  const r = await binom([{ name: 'totals' }, { click_id: 'c1', status: 'sale' }]);
+  assert.deepEqual(r.out[0].json.rows.map(x => x.sub_id), ['c1']);
+});
+
+test('Binom: ответ без журнала останавливает загрузку', async () => {
+  await assert.rejects(binom({ error: { message: 'Unauthorized', code: 401 } }), /вернул ошибку.*Unauthorized/);
+  await assert.rejects(binom('<html>Panel</html>'), /текстом/);
+  await assert.rejects(binom(''), /неожиданном виде|пустой/);
+  await assert.rejects(binom({ data: [{ click_id: 'c1', status: 'sale' }] }), /нет click_id/);
+  await assert.rejects(binom([null, { click_id: 'c1' }]), /не объект/);
+  await assert.rejects(binom([{ click_id: 'c1' }, { click_id: 'c2' }]), /нет статуса/);
+});
+
+// ===== Remoby и TrafficStars: карточки =====
+test('Remoby: карточка кампании, адрес и заголовок', async () => {
+  const code = node(workflow('28-collect-remoby.json'), 'rm-card').parameters.jsCode;
+  const r = await run(code, { items: camps, env: { REMOBY_API_KEY: 'r', REMOBY_API_URL: 'http://remoby.test/v1' }, http: [ok({ items: [{ id: 985197, price: 1.2 }] })] });
+  assert.equal(r.calls[0].url, 'http://remoby.test/v1/campaigns?id=985197');
+  assert.equal(r.calls[0].headers.Authorization, 'Bearer r');
+  assert.equal(r.out[0].json.ok, true);
+});
+
+test('TrafficStars: карточка с токеном из узла «Актуальный токен»', async () => {
+  const code = node(workflow('26-collect-trafficstars.json'), 'ts-card-http').parameters.jsCode;
+  const r = await run(code, { items: camps, env: { TRAFFICSTARS_API_URL: 'http://ts.test' }, nodes: { 'Актуальный токен': [{ json: { access_token: 'at-1' } }] }, http: [ok({ id: 985197 }), ok({ id: 777 })] });
+  assert.deepEqual(r.calls.map(c => [c.url, c.headers.Authorization]), [['http://ts.test/v1.1/campaigns/985197', 'Bearer at-1'], ['http://ts.test/v1.1/campaigns/777', 'Bearer at-1']]);
+});
+
+// ===== «Загрузка завершена»: выражение параметров =====
+const expression = (file, id) => {
+  const expr = node(workflow(file), id).parameters.options.queryReplacement;
+  assert.match(expr, /^=\{\{ (.*) \}\}$/);
+  return new Function('$json', '$', `return ${expr.slice(4, -3)};`);
+};
+
+test('Kadam, Remoby, TrafficStars: расход отмечается загруженным и при непрочитанной карточке', () => {
+  const bad = { campaign_id: 'kd1', ok: false, body: null, why: 'timeout of 20000ms exceeded' };
+  assert.deepEqual(expression('27-collect-kadam.json', 'kd-finish')(bad, () => ({ first: () => ({ json: { tz_name: 'Etc/GMT-3' } }) })), ['kd1', false, '{}', 'Etc/GMT-3', 'timeout of 20000ms exceeded']);
+  assert.deepEqual(expression('28-collect-remoby.json', 'rm-finish')(bad, null), ['kd1', false, '{}', 'UTC', 'timeout of 20000ms exceeded']);
+  assert.deepEqual(expression('26-collect-trafficstars.json', 'ts-finish')(bad, null), ['kd1', false, '{}', 'timeout of 20000ms exceeded']);
+  const good = { campaign_id: 'kd1', ok: true, body: { data: { status: 10 } }, why: '' };
+  assert.deepEqual(expression('27-collect-kadam.json', 'kd-finish')(good, () => ({ first: () => ({ json: { tz_name: 'UTC' } }) })), ['kd1', true, '{"data":{"status":10}}', 'UTC', '']);
+  for (const [file, id, loader] of [['27-collect-kadam.json', 'kd-finish', 'load_kd_campaign'], ['28-collect-remoby.json', 'rm-finish', 'load_rm_campaign'], ['26-collect-trafficstars.json', 'ts-finish', 'load_ts_campaign']]) {
+    const q = node(workflow(file), id).parameters.query;
+    assert.match(q, new RegExp(`CASE WHEN \\$2::boolean THEN opt\\.${loader}\\(`));
+    assert.match(q, /CASE WHEN \$2::boolean THEN NULL ELSE opt\.notify\('warn'/);
+    assert.ok(q.trim().endsWith('opt.mark_spend_loaded($1)'), 'отметка расхода вне условия');
+  }
+});
+
+// ===== Настройки исполнений =====
+test('у всех воркфлоу есть обработчик ошибок и предел времени', () => {
+  const dir = require('path').join(__dirname, '..', '..', 'n8n', 'workflows');
+  const files = require('fs').readdirSync(dir).filter(f => f.endsWith('.json') && !f.startsWith('90-'));
+  assert.ok(files.length >= 12, 'воркфлоу найдены: ' + files.length);
+  for (const f of files) {
+    const s = workflow(f).settings;
+    assert.equal(s.errorWorkflow, 'zaErrors00000001', f);
+    assert.equal(s.executionTimeout, 1500, f);
+  }
+});
+
+test('ошибки исполнений хранятся, кроме TrafficStars: там в данных токены', () => {
+  assert.equal(workflow('10-collect-binom.json').settings.saveDataErrorExecution, 'all');
+  assert.equal(workflow('10-collect-binom.json').settings.saveManualExecutions, true);
+  assert.equal(workflow('26-collect-trafficstars.json').settings.saveDataErrorExecution, 'none');
+});
