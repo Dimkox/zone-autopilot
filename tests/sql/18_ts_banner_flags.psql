@@ -11,6 +11,8 @@ SELECT t.eq('подпись креатива — страны кампании',
 SELECT t.eq('по первому снимку сообщений нет', (SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'tsflag:%'), 0::bigint);
 SELECT t.eq('по первому снимку истории нет', (SELECT count(*) FROM opt.ts_banner_flag_log), 0::bigint);
 SELECT t.eq('незнакомые ID попадают в справочник с пустым названием', (SELECT string_agg(flag_id::text||':'||coalesce(name,'?'), ' ' ORDER BY flag_id) FROM opt.ts_flag_ref), '47:? 229:? 253:? 294:? 334:?');
+-- 023: в сводке флаги идут по номеру; как текст «47» стояло бы после «334»
+SELECT t.eq('флаги в сводке идут по номеру, а не как текст', (SELECT flags FROM opt.v_ts_flags WHERE campaign_id='ts1723313'), '47 (название неизвестно), 229 (название неизвестно), 253 (название неизвестно), 294 (название неизвестно), 334 (название неизвестно)');
 SELECT t.eq('название неизвестного флага', opt.ts_flag_name(47), '47 (название неизвестно)');
 SELECT opt.load_ts_banner_flags('ts1723313', :'s1');
 SELECT t.eq('тот же снимок повторно: ни сообщений, ни истории', (SELECT count(*) FROM opt.ts_banner_flag_log) + (SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'tsflag:%'), 0::bigint);
