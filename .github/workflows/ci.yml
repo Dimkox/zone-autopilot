@@ -1,0 +1,34 @@
+name: ci
+
+on:
+  push:
+    branches: [main, 'feat/**']
+  pull_request:
+
+permissions: {}
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # проверка секретов смотрит всю историю
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: PostgreSQL 16
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-16
+          echo "PGBIN=/usr/lib/postgresql/16/bin" >> "$GITHUB_ENV"
+      - name: Секреты в git
+        run: sh scripts/check-secrets.sh
+      - name: Код узлов воркфлоу
+        run: node --test tests/unit/*.test.js
+      - name: SQL
+        run: |
+          eval "$(sh scripts/testdb.sh start)"
+          sh tests/run_sql.sh
+          sh scripts/testdb.sh stop
