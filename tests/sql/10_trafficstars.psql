@@ -1,5 +1,5 @@
 -- TrafficStars: третья сеть (только чтение / shadow), префикс ts, кэш и ротация токенов, сводка с Binom
-set cfg '{"campaign_ids":"77","re_campaign_ids":"500","ts_campaign_ids":"1723313, ts999","base_cpm":"1.5","mode":"shadow","target_cac":"10","max_cac":"20"}'
+\set cfg '{"campaign_ids":"77","re_campaign_ids":"500","ts_campaign_ids":"1723313, ts999","base_cpm":"1.5","mode":"shadow","target_cac":"10","max_cac":"20"}'
 
 -- ===== настройки
 SELECT t.eq('три сети одним вызовом', opt.sync_config(:'cfg'), 4);
