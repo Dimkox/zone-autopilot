@@ -131,6 +131,7 @@ services:
     ports: ["127.0.0.1:18180:18180"]
     volumes:
       # длинная форма: без неё docker сам создаст папку на месте отсутствующего конфига
+      # образ работает от пользователя 65532: конфиг должен быть читаем его группе (root:65532, 640), иначе сервис падает с permission denied
       - type: bind
         source: ${BINOM_VPN_CONFIG:-/etc/binom-vpn-container/config.json}
         target: /etc/xray/config.json
