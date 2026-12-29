@@ -1,7 +1,9 @@
 name: zone-autopilot
 
 x-n8n: &n8n
-  image: n8nio/n8n:2.50.18   # версия, на которой пройден сквозной тест
+  # 2.50.18 закрыта advisory GHSA-2mww-g3mx-q2gq и GHSA-35pc-7m6h-6c56 (исправлено в 2.50.19).
+  # Сквозной тест (make test-e2e) пройден на 2.50.18; на 2.50.20 его не повторяли
+  image: n8nio/n8n:2.50.20
   environment: &n8n-env
     DB_TYPE: postgresdb
     DB_POSTGRESDB_HOST: postgres
@@ -38,6 +40,12 @@ x-n8n: &n8n
     CAMPAIGN_TRAFFIC_TYPE: ${CAMPAIGN_TRAFFIC_TYPE:-}
     KADAM_BINOM_ZONE_TOKEN: ${KADAM_BINOM_ZONE_TOKEN:-token_1}
     KADAM_BINOM_CAMPAIGN_TOKEN: ${KADAM_BINOM_CAMPAIGN_TOKEN:-token_3}
+    REMOBY_API_URL: ${REMOBY_API_URL:-https://api.remoby.com/v1}
+    REMOBY_API_KEY: ${REMOBY_API_KEY:-}
+    REMOBY_CAMPAIGN_IDS: ${REMOBY_CAMPAIGN_IDS:-}
+    REMOBY_BINOM_ZONE_TOKEN: ${REMOBY_BINOM_ZONE_TOKEN:-token_1}
+    REMOBY_BINOM_CAMPAIGN_TOKEN: ${REMOBY_BINOM_CAMPAIGN_TOKEN:-token_6}
+    CAMPAIGN_DOMAIN: ${CAMPAIGN_DOMAIN:-}
     TRACKER: ${TRACKER:-keitaro}
     KEITARO_URL: ${KEITARO_URL:-}
     KEITARO_API_KEY: ${KEITARO_API_KEY:-}
@@ -53,7 +61,8 @@ x-n8n: &n8n
     TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
     TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
     HEARTBEAT_URL: ${HEARTBEAT_URL:-}
-    OPTIMIZER_MODE: ${OPTIMIZER_MODE:-auto}
+    # нет значения в .env = только запись решений; auto включает запись в кабинеты
+    OPTIMIZER_MODE: ${OPTIMIZER_MODE:-shadow}
     TARGET_CAC: ${TARGET_CAC:-100}
     MAX_CAC: ${MAX_CAC:-200}
     TARGET_LEAD: ${TARGET_LEAD:-0.69}
@@ -66,6 +75,8 @@ x-n8n: &n8n
     TRAFFICSTARS_MAX_CPM: ${TRAFFICSTARS_MAX_CPM:-}
     KADAM_BASE_CPM: ${KADAM_BASE_CPM:-}
     KADAM_MAX_CPM: ${KADAM_MAX_CPM:-}
+    REMOBY_BASE_CPM: ${REMOBY_BASE_CPM:-}
+    REMOBY_MAX_CPM: ${REMOBY_MAX_CPM:-}
     HOLDOUT_PERCENT: ${HOLDOUT_PERCENT:-0}
     # Цели по кампаниям: ID:цена регистрации:CAC:потолок CAC через запятую. Пусто = общие TARGET_*
     CAMPAIGN_TARGETS: ${CAMPAIGN_TARGETS:-}
@@ -75,12 +86,14 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
     environment: { POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?запустите make init}", TZ: Europe/Moscow }
     volumes: [pg_data:/var/lib/postgresql/data]
     healthcheck: { test: ["CMD-SHELL", "pg_isready -U postgres -h 127.0.0.1"], interval: 5s, timeout: 3s, retries: 30 }
 
   migrate:   # создаёт базы и роли, применяет миграции и завершается
     image: postgres:16-alpine
+    security_opt: ["no-new-privileges:true"]
     depends_on: { postgres: { condition: service_healthy } }
     environment: { PGHOST: postgres, PGUSER: postgres, PGPASSWORD: "${POSTGRES_PASSWORD}", OPT_DB_PASSWORD: "${OPT_DB_PASSWORD}", N8N_DB_PASSWORD: "${N8N_DB_PASSWORD}" }
     volumes: [./db:/db:ro]
@@ -88,12 +101,14 @@ services:
 
   n8n-import:   # загружает воркфлоу и ссылки на ключи, публикует и завершается
     <<: *n8n
+    security_opt: ["no-new-privileges:true"]
     depends_on: { migrate: { condition: service_completed_successfully } }
     entrypoint: ["sh", "/project/scripts/n8n-import.sh"]
 
   n8n:
     <<: *n8n
     restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
     depends_on: { n8n-import: { condition: service_completed_successfully } }
     ports: ["127.0.0.1:${N8N_PORT:-5678}:5678"]
     healthcheck: { test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:5678/healthz || exit 1"], interval: 30s, timeout: 5s, retries: 5, start_period: 60s }
@@ -101,9 +116,28 @@ services:
   backup:   # ежедневная копия базы решений, хранится 14 дней
     image: postgres:16-alpine
     restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
     depends_on: { migrate: { condition: service_completed_successfully } }
     environment: { PGHOST: postgres, PGUSER: optimizer, PGPASSWORD: "${OPT_DB_PASSWORD}", TZ: Europe/Moscow }
     volumes: [./backups:/backups, ./scripts:/project/scripts:ro]
     command: ["sh", "/project/scripts/backup-loop.sh"]
 
-volumes: { pg_data: {}, n8n_data: {} }
+  binom-vpn:   # HTTP-прокси для Binom через Xray. Включается профилем: COMPOSE_PROFILES=binom-vpn в .env, прокси в BINOM_PROXY=http://binom-vpn:18180
+    profiles: ["binom-vpn"]
+    image: ghcr.io/xtls/xray-core:26.12.22
+    restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    command: ["run", "-config", "/etc/xray/config.json"]
+    ports: ["127.0.0.1:18180:18180"]
+    volumes:
+      # длинная форма: без неё docker сам создаст папку на месте отсутствующего конфига
+      # образ работает от пользователя 65532: конфиг должен быть читаем его группе (root:65532, 640), иначе сервис падает с permission denied
+      - type: bind
+        source: ${BINOM_VPN_CONFIG:-/etc/binom-vpn-container/config.json}
+        target: /etc/xray/config.json
+        read_only: true
+        bind: { create_host_path: false }
+      - xray_etc:/usr/local/etc/xray
+      - xray_log:/var/log/xray
+
+volumes: { pg_data: {}, n8n_data: {}, xray_etc: {}, xray_log: {} }

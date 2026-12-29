@@ -7,12 +7,16 @@ const msk = n => new Date(Date.now() + 3 * 36e5 - n * 864e5).toISOString().slice
 const ids = (s, cut) => (s || '').split(',').map(x => x.trim().replace(cut || '', '')).filter(Boolean);
 const NEED = ['account.read', 'stats.read', 'campaigns.read', 'campaigns.toggle', 'creatives.read', 'tracking.read', 'tracking.write'];
 (async () => {
-  const YT = ids(E.YOUTARGET_CAMPAIGN_IDS), RE = ids(E.REACHEFFECT_CAMPAIGN_IDS, /^re/), TS = ids(E.TRAFFICSTARS_CAMPAIGN_IDS, /^ts/), KD = ids(E.KADAM_CAMPAIGN_IDS, /^kd/);
-  if (!YT.length && !RE.length && !TS.length && !KD.length) say('НЕТ', 'нет ни одной кампании: заполните YOUTARGET_CAMPAIGN_IDS, REACHEFFECT_CAMPAIGN_IDS, TRAFFICSTARS_CAMPAIGN_IDS или KADAM_CAMPAIGN_IDS');
+  const YT = ids(E.YOUTARGET_CAMPAIGN_IDS), RE = ids(E.REACHEFFECT_CAMPAIGN_IDS, /^re/), TS = ids(E.TRAFFICSTARS_CAMPAIGN_IDS, /^ts/), KD = ids(E.KADAM_CAMPAIGN_IDS, /^kd/), RM = ids(E.REMOBY_CAMPAIGN_IDS, /^rm/);
+  if (!YT.length && !RE.length && !TS.length && !KD.length && !RM.length) say('НЕТ', 'нет ни одной кампании: заполните YOUTARGET_CAMPAIGN_IDS, REACHEFFECT_CAMPAIGN_IDS, TRAFFICSTARS_CAMPAIGN_IDS, KADAM_CAMPAIGN_IDS или REMOBY_CAMPAIGN_IDS');
   if (E.YOUTARGET_API_TOKEN && !YT.length) say('!', 'YouTarget: ключ есть, а YOUTARGET_CAMPAIGN_IDS пуст. Эта сеть не управляется');
   if (E.REACHEFFECT_API_KEY && !RE.length) say('!', 'ReachEffect: ключ есть, а REACHEFFECT_CAMPAIGN_IDS пуст. Эта сеть не управляется');
   if (E.TRAFFICSTARS_REFRESH_TOKEN && !TS.length) say('!', 'TrafficStars: токен есть, а TRAFFICSTARS_CAMPAIGN_IDS пуст. Эта сеть не собирается');
   if (E.KADAM_API_KEY && !KD.length) say('!', 'Kadam: ключ есть, а KADAM_CAMPAIGN_IDS пуст. Эта сеть не собирается');
+  if (!(E.REMOBY_API_KEY || '').trim()) say('ок', 'Remoby: не настроен (REMOBY_API_KEY пуст), сеть выключена');
+  else if (!RM.length) say('!', 'Remoby: ключ есть, а REMOBY_CAMPAIGN_IDS пуст. Эта сеть не собирается');
+  if (RM.length && (E.REMOBY_API_KEY || '').trim()) say('ок', `Remoby: ключ задан, кампаний ${RM.length} (${RM.join(', ')}), запись только в режиме auto`);
+  if (RM.length && !(E.REMOBY_API_KEY || '').trim()) say('!', 'Remoby: заданы REMOBY_CAMPAIGN_IDS, но REMOBY_API_KEY пуст. Сеть выключена, пока нет ключа');
   if (KD.length) {
     if (!E.KADAM_API_KEY) say('НЕТ', 'Kadam: заданы KADAM_CAMPAIGN_IDS, но KADAM_API_KEY пуст');
     else say('ок', `Kadam: ключ задан, кампаний ${KD.length} (${KD.join(', ')}), режим только чтение`);
@@ -20,6 +24,10 @@ const NEED = ['account.read', 'stats.read', 'campaigns.read', 'campaigns.toggle'
   if (TS.length) {
     if (!E.TRAFFICSTARS_REFRESH_TOKEN) say('НЕТ', 'TrafficStars: заданы TRAFFICSTARS_CAMPAIGN_IDS, но TRAFFICSTARS_REFRESH_TOKEN пуст');
     else say('ок', `TrafficStars: токен задан, кампаний ${TS.length} (${TS.join(', ')}), режим только чтение (ротация refresh_token в БД)`);
+    // Флаги ограничений креативов из последнего почасового снимка в базе. Строку готовит opt.ts_flags_line() и передаёт scripts/up.sh;
+    // сам preflight токен не трогает: токен ротируется при каждом обновлении
+    const fl = (E.TS_FLAGS_SUMMARY || '').trim();
+    say('ок', fl || 'TrafficStars: флаги ограничений креативов ещё не собраны (появятся после первого почасового сбора)');
   }
   const yt = { headers: { Authorization: `Token ${E.YOUTARGET_API_TOKEN}` } };
   for (const id of YT) await safe(`YouTarget ${id}`, async () => {
@@ -69,6 +77,10 @@ const NEED = ['account.read', 'stats.read', 'campaigns.read', 'campaigns.toggle'
     if (me.s !== 200) return say('НЕТ', `Kadam: проверка ключа, ответ ${me.s}`);
     const acc = me.b?.data || {};
     say('ок', `Kadam: ключ принят, аккаунт ${acc.id}, баланс ${acc.balance} ${String(acc.currency || '').toUpperCase()}, часовой пояс UTC${Number(acc.timezone) >= 0 ? '+' : ''}${acc.timezone ?? 0}`);
+    // расход Kadam записывается в валюте аккаунта без пересчёта, а цели и ставки в .env заданы в USD
+    if (String(acc.currency || '').toUpperCase() !== 'USD') say('!', `Kadam: валюта аккаунта ${acc.currency || 'не указана'}, а цели и ставки в .env в долларах. Расход сравнивается с ними без пересчёта`);
+    // домен в CAMPAIGN_DOMAIN: пусто = ссылки кампаний не проверяем
+    const home = (E.CAMPAIGN_DOMAIN || '').trim().toLowerCase();
     for (const id of KD) {
       const c = await call(`${kb}/campaigns/${id}`, kh);
       if (c.s !== 200) { say('НЕТ', `Kadam: кампания ${id}, ответ ${c.s}. Проверьте номер`); continue; }
@@ -76,12 +88,31 @@ const NEED = ['account.read', 'stats.read', 'campaigns.read', 'campaigns.toggle'
       const pm = { 0: 'CPC', 2: 'CPM', 4: 'CPA Target' }[d.cpType] || d.cpType;
       const bids = Array.isArray(d.bids) ? d.bids.map(x => x.bid).join('/') : '—';
       say('ок', `Kadam: кампания ${id} «${d.name}», оплата ${pm}, ставка ${bids}, статус ${d.status === 10 ? 'активна' : d.status}, дневной лимит ${d.dayMoneyLimit ?? '—'}`);
-      if (d.url && !/wowbox\.space/.test(d.url)) say('!', `Kadam: кампания ${id} ведёт не на wowbox.space`);
+      if (home && d.url && !String(d.url).toLowerCase().includes(home)) say('!', `Kadam: кампания ${id} ведёт не на ${home}`);
     }
     if ((E.TRACKER || '').trim().toLowerCase() === 'binom') {
       const map = String(E.BINOM_CAMPAIGN_MAP || '');
       const miss = KD.filter(id => !new RegExp('\\d+:kd' + id + '(,|$)').test(map.replace(/\s/g, '')));
       if (miss.length) say('!', `Kadam: добавьте в BINOM_CAMPAIGN_MAP пары binom_id:kd<ID> для кампаний ${miss.join(', ')}. Без них визиты Kadam группируются по общему BINOM_ZONE_TOKEN`);
+    }
+  });
+  if (RM.length && (E.REMOBY_API_KEY || '').trim()) await safe('Remoby', async () => {
+    const rb = (E.REMOBY_API_URL || 'https://api.remoby.com/v1').replace(/\/+$/, '');
+    const rh = { headers: { Authorization: `Bearer ${E.REMOBY_API_KEY.trim()}`, Accept: 'application/json' } };
+    const bal = await call(`${rb}/advertiser/balance`, rh);
+    if (bal.s === 401 || bal.s === 403) return say('НЕТ', `Remoby: ключ не принят (${bal.s}${bal.b?.detail ? ', ' + bal.b.detail : ''})`);
+    if (bal.s !== 200) return say('НЕТ', `Remoby: проверка ключа, ответ ${bal.s}`);
+    say('ок', `Remoby: ключ принят, баланс ${bal.b?.balance} ${bal.b?.currency || ''}`);
+    for (const id of RM) {
+      const c = await call(`${rb}/campaigns?id=${encodeURIComponent(id)}`, rh);
+      const d = c.s === 200 && Array.isArray(c.b?.items) ? c.b.items.find(x => String(x.id) === String(id)) : null;
+      if (!d) { say('НЕТ', `Remoby: кампания ${id}, ответ ${c.s}. Проверьте номер`); continue; }
+      say('ок', `Remoby: кампания ${id} «${d.name}», оплата ${d.pricing_model ?? '—'}, ставка ${d.price ?? '—'}, статус ${d.status}, дневной лимит ${d.limit_daily_budget ?? '—'}${d.managed_type === 'managed' ? ', ведёт менеджер Remoby' : ''}`);
+    }
+    if ((E.TRACKER || '').trim().toLowerCase() === 'binom') {
+      const map = String(E.BINOM_CAMPAIGN_MAP || '');
+      const miss = RM.filter(id => !new RegExp('\\d+:rm' + id + '(,|$)').test(map.replace(/\s/g, '')));
+      if (miss.length) say('!', `Remoby: добавьте в BINOM_CAMPAIGN_MAP пары binom_id:rm<ID> для кампаний ${miss.join(', ')}. Без них визиты Remoby группируются по общему BINOM_ZONE_TOKEN`);
     }
   });
   const tracker = (E.TRACKER || 'keitaro').trim().toLowerCase();

@@ -6,7 +6,7 @@
     "executionOrder": "v1",
     "timezone": "Europe/Moscow",
     "saveDataSuccessExecution": "none",
-    "saveDataErrorExecution": "all",
+    "saveDataErrorExecution": "none",
     "saveManualExecutions": false,
     "executionTimeout": 1500,
     "errorWorkflow": "zaErrors00000001"
@@ -62,7 +62,7 @@
         "operation": "executeQuery",
         "query": "SELECT opt.sync_config($1::jsonb) AS campaigns",
         "options": {
-          "queryReplacement": "={{ [JSON.stringify({campaign_ids: $env.YOUTARGET_CAMPAIGN_IDS, re_campaign_ids: $env.REACHEFFECT_CAMPAIGN_IDS, ts_campaign_ids: $env.TRAFFICSTARS_CAMPAIGN_IDS, kd_campaign_ids: $env.KADAM_CAMPAIGN_IDS, campaign_traffic_type: $env.CAMPAIGN_TRAFFIC_TYPE || '', mode: $env.OPTIMIZER_MODE, target_lead: $env.TARGET_LEAD, target_qual: $env.TARGET_QUAL, target_cac: $env.TARGET_CAC, max_cac: $env.MAX_CAC, base_cpm: $env.BASE_CPM, max_cpm: $env.MAX_CPM, re_base_cpm: $env.REACHEFFECT_BASE_CPM, re_max_cpm: $env.REACHEFFECT_MAX_CPM, ts_base_cpm: $env.TRAFFICSTARS_BASE_CPM, ts_max_cpm: $env.TRAFFICSTARS_MAX_CPM, kd_base_cpm: $env.KADAM_BASE_CPM, kd_max_cpm: $env.KADAM_MAX_CPM, holdout_percent: $env.HOLDOUT_PERCENT, campaign_targets: $env.CAMPAIGN_TARGETS})] }}"
+          "queryReplacement": "={{ [JSON.stringify({campaign_ids: $env.YOUTARGET_CAMPAIGN_IDS, re_campaign_ids: $env.REACHEFFECT_CAMPAIGN_IDS, ts_campaign_ids: $env.TRAFFICSTARS_CAMPAIGN_IDS, kd_campaign_ids: $env.KADAM_CAMPAIGN_IDS, rm_campaign_ids: $env.REMOBY_CAMPAIGN_IDS, campaign_traffic_type: $env.CAMPAIGN_TRAFFIC_TYPE || '', mode: $env.OPTIMIZER_MODE, target_lead: $env.TARGET_LEAD, target_qual: $env.TARGET_QUAL, target_cac: $env.TARGET_CAC, max_cac: $env.MAX_CAC, base_cpm: $env.BASE_CPM, max_cpm: $env.MAX_CPM, re_base_cpm: $env.REACHEFFECT_BASE_CPM, re_max_cpm: $env.REACHEFFECT_MAX_CPM, ts_base_cpm: $env.TRAFFICSTARS_BASE_CPM, ts_max_cpm: $env.TRAFFICSTARS_MAX_CPM, kd_base_cpm: $env.KADAM_BASE_CPM, kd_max_cpm: $env.KADAM_MAX_CPM, rm_base_cpm: $env.REMOBY_BASE_CPM, rm_max_cpm: $env.REMOBY_MAX_CPM, holdout_percent: $env.HOLDOUT_PERCENT, campaign_targets: $env.CAMPAIGN_TARGETS})] }}"
         }
       }
     },
@@ -231,9 +231,9 @@
       },
       "parameters": {
         "operation": "executeQuery",
-        "query": "SELECT opt.save_net_token('trafficstars', $1, $2, $3::int, $4) AS access_token",
+        "query": "SELECT opt.save_net_token('trafficstars', $1, $2, $3::int, $4, $5) AS access_token",
         "options": {
-          "queryReplacement": "={{ [$json.access_token || '', $json.refresh_token || '', Number($json.expires_in || 86400), $env.TRAFFICSTARS_REFRESH_TOKEN || ''] }}"
+          "queryReplacement": "={{ [$json.access_token || '', $json.refresh_token || '', Number($json.expires_in || 86400), $env.TRAFFICSTARS_REFRESH_TOKEN || '', $('Проверить токен').item.json.refresh_token || ''] }}"
         }
       }
     },
@@ -365,32 +365,14 @@
     {
       "id": "ts-card-http",
       "name": "Карточка кампании",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
       "position": [
         2880,
         80
       ],
       "parameters": {
-        "method": "GET",
-        "url": "={{ ($env.TRAFFICSTARS_API_URL || 'https://api.trafficstars.com').replace(/\\/+$/, '') }}/v1.1/campaigns/{{ $json.net_id }}",
-        "sendHeaders": true,
-        "headerParameters": {
-          "parameters": [
-            {
-              "name": "Authorization",
-              "value": "=Bearer {{ $('Актуальный токен').first().json.access_token }}"
-            }
-          ]
-        },
-        "options": {
-          "timeout": 20000,
-          "response": {
-            "response": {
-              "fullResponse": true
-            }
-          }
-        }
+        "jsCode": "// Только чтение: GET /v1.1/campaigns/{id} = карточка кампании (ставка, статус, дневной лимит).\n// Пауза 300 мс перед запросом. Сетевая ошибка, 429 и 5xx: до трёх попыток с паузой.\n// Узел Code в n8n ограничен 300 секундами (N8N_RUNNERS_TASK_TIMEOUT). Когда бюджет времени вышел, новые запросы\n// не отправляются: кампания получает «не прочитана», и «Загрузка завершена» всё равно отметит расход.\n// Попытка длится до 20 секунд, поэтому бюджет 230 секунд: узел кончается раньше лимита\n// На каждую кампанию ровно один элемент, даже если карточка не прочиталась: из-за одной карточки «Загрузка завершена»\n// не должна оставлять расход «не загруженным» (29.12.2026: таймауты по одной кампании останавливали сбор целиком)\nconst base = ($env.TRAFFICSTARS_API_URL || 'https://api.trafficstars.com').replace(/\\/+$/, '');\nconst token = $('Актуальный токен').first().json.access_token;\nconst headers = { Authorization: 'Bearer ' + token, Accept: 'application/json' };\nconst sleep = ms => new Promise(r => setTimeout(r, ms));\nconst deadline = Date.now() + 230000;\nconst NO_TIME = 'время узла вышло: лимит n8n 300 секунд, запросы больше не отправлялись';\nasync function call(method, url, body) {\n  for (let attempt = 1; ; attempt++) {\n    if (Date.now() > deadline) throw new Error(NO_TIME);\n    await sleep(300);\n    try {\n      const resp = await this.helpers.httpRequest({ method, url, headers, body, json: true, timeout: 20000, returnFullResponse: true, ignoreHttpStatusErrors: true });\n      if (!resp || typeof resp.statusCode !== 'number') throw new Error('пустой ответ');\n      if ((resp.statusCode === 429 || resp.statusCode >= 500) && attempt < 3) { await sleep(1000 * attempt); continue; }\n      return { status: resp.statusCode, body: resp.body };\n    } catch (e) {\n      // после третьей попытки или когда время вышло: сообщение называет число попыток\n      if (attempt >= 3 || Date.now() > deadline) throw new Error(attempt + (attempt === 1 ? ' попытка: ' : ' попытки: ') + String((e && (e.message || e.description)) || e).slice(0, 200));\n      await sleep(1000 * attempt);\n    }\n  }\n}\nconst out = [];\nfor (const it of $input.all()) {\n  const { campaign_id, net_id } = it.json;\n  let ok = false, body = null, why = '';\n  try {\n    const r = await call.call(this, 'GET', base + '/v1.1/campaigns/' + encodeURIComponent(net_id));\n    if (r.status >= 200 && r.status <= 299) { ok = true; body = r.body; } else why = 'HTTP ' + r.status;\n  } catch (e) { why = String((e && (e.message || e.description)) || e).slice(0, 200); }\n  out.push({ json: { campaign_id, net_id, ok, body, why } });\n}\nreturn out;\n"
       }
     },
     {
@@ -410,9 +392,9 @@
       },
       "parameters": {
         "operation": "executeQuery",
-        "query": "SELECT opt.load_ts_campaign($1, $2::jsonb), opt.mark_spend_loaded($1)",
+        "query": "SELECT CASE WHEN $2::boolean THEN opt.load_ts_campaign($1, $3::jsonb) END,\n       CASE WHEN $2::boolean THEN NULL ELSE opt.notify('warn', 'tscard:' || $1 || ':' || current_date,\n         format('TrafficStars, кампания %s: карточка не прочитана (%s). Расход записан, ставка и статус кампании не обновлены.', $1, $4)) END,\n       opt.mark_spend_loaded($1)",
         "options": {
-          "queryReplacement": "={{ [$('Кампании').item.json.campaign_id, JSON.stringify($json.body ?? {})] }}"
+          "queryReplacement": "={{ [$json.campaign_id, $json.ok, JSON.stringify($json.body ?? {}), $json.why] }}"
         }
       }
     },
@@ -427,8 +409,65 @@
       ],
       "parameters": {
         "width": 520,
-        "height": 150,
-        "content": "## Сбор TrafficStars (только чтение)\nКэширует access_token (TTL 24ч) и сохраняет ротированный refresh_token в opt.net_token.\nЧитает расход по площадкам (/v1.1/advertiser/custom/report/by-spot) и карточку кампании (/v1.1/campaigns/{id}).\nЗаписи в TrafficStars (ставки, паузы, исключения) здесь нет."
+        "height": 190,
+        "content": "## Сбор TrafficStars (только чтение)\nКэширует access_token (TTL 24ч) и сохраняет ротированный refresh_token в opt.net_token.\nЧитает расход по площадкам (/v1.1/advertiser/custom/report/by-spot) и карточку кампании (/v1.1/campaigns/{id}).\nКарточка: до трёх попыток; непрочитанная карточка не мешает отметить расход загруженным (сообщение warn раз в день).\nФлаги ограничений креативов (/v2/banners): снимок раз в час в opt.ts_banner_flags, изменения — в историю и в Telegram.\nНазвания флагов — в opt.ts_flag_ref: у сети нет справочника, незнакомые ID помечены «название неизвестно».\nЗаписи в TrafficStars (ставки, паузы, исключения) здесь нет."
+      }
+    },
+    {
+      "id": "ts-fl-camps",
+      "name": "Кампании для флагов",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        3320,
+        80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "executeOnce": true,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT campaign_id, net_id FROM opt.campaign_cfg WHERE network='trafficstars' AND mode <> 'off' ORDER BY 1"
+      }
+    },
+    {
+      "id": "ts-fl-read",
+      "name": "Флаги ограничений креативов",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3540,
+        80
+      ],
+      "parameters": {
+        "jsCode": "// Только чтение: GET /v2/banners?campaign_id=ID&size=100 = креативы кампании с флагами ограничений (limitations_flags).\n// Пауза 300 мс перед запросом. Сетевая ошибка, 429 и 5xx: до трёх попыток с паузой. Ответ (и ошибку) решает SQL:\n// opt.load_ts_banner_flags пишет снимок, историю и сообщения об изменениях. В TrafficStars ничего не пишется.\n// Узел Code в n8n ограничен 300 секундами (N8N_RUNNERS_TASK_TIMEOUT): бюджет 230 секунд, попытка длится до 20 секунд\nconst base = ($env.TRAFFICSTARS_API_URL || 'https://api.trafficstars.com').replace(/\\/+$/, '');\nconst token = $('Актуальный токен').first().json.access_token;\nconst headers = { Authorization: 'Bearer ' + token, Accept: 'application/json' };\nconst sleep = ms => new Promise(r => setTimeout(r, ms));\nconst deadline = Date.now() + 230000;\nconst NO_TIME = 'время узла вышло: лимит n8n 300 секунд, запросы больше не отправлялись';\nasync function call(url) {\n  for (let attempt = 1; ; attempt++) {\n    if (Date.now() > deadline) throw new Error(NO_TIME);\n    await sleep(300);\n    try {\n      const resp = await this.helpers.httpRequest({ method: 'GET', url, headers, json: true, timeout: 20000, returnFullResponse: true, ignoreHttpStatusErrors: true });\n      if (!resp || typeof resp.statusCode !== 'number') throw new Error('пустой ответ');\n      if ((resp.statusCode === 429 || resp.statusCode >= 500) && attempt < 3) { await sleep(1000 * attempt); continue; }\n      return { status: resp.statusCode, body: resp.body };\n    } catch (e) {\n      // после третьей попытки или когда время вышло: сообщение называет число попыток\n      if (attempt >= 3 || Date.now() > deadline) throw new Error(attempt + (attempt === 1 ? ' попытка: ' : ' попытки: ') + String((e && (e.message || e.description)) || e).slice(0, 200));\n      await sleep(1000 * attempt);\n    }\n  }\n}\nconst out = [];\nfor (const it of $input.all()) {\n  const { campaign_id, net_id } = it.json;\n  let r = null, why = '';\n  try { r = await call.call(this, base + '/v2/banners?campaign_id=' + encodeURIComponent(net_id) + '&size=100'); }\n  catch (e) { why = String((e && (e.message || e.description)) || e).slice(0, 200); }\n  out.push({ json: { campaign_id, statusCode: r ? r.status : null, body: r ? r.body : null, error: why } });\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "ts-fl-save",
+      "name": "Записать флаги креативов",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        3760,
+        80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.load_ts_banner_flags($1, $2::jsonb) AS banners",
+        "options": {
+          "queryReplacement": "={{ [$json.campaign_id, JSON.stringify($json)] }}"
+        }
       }
     }
   ],
@@ -600,6 +639,39 @@
         [
           {
             "node": "Загрузка завершена",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Загрузка завершена": {
+      "main": [
+        [
+          {
+            "node": "Кампании для флагов",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Кампании для флагов": {
+      "main": [
+        [
+          {
+            "node": "Флаги ограничений креативов",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Флаги ограничений креативов": {
+      "main": [
+        [
+          {
+            "node": "Записать флаги креативов",
             "type": "main",
             "index": 0
           }

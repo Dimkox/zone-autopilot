@@ -1,0 +1,39 @@
+-- 020: токен TrafficStars, перечитывание коэффициента зоны, понятная ошибка чисел в отчёте YouTarget
+
+-- ===== токен TrafficStars: поздняя запись не затирает свежую пару =====
+SELECT t.eq('первое сохранение', opt.save_net_token('trafficstars', 'acc-1', 'rt-1', 86400, 'env-rt', 'env-rt'), 'acc-1');
+SELECT t.eq('запись тем же токеном проходит', opt.save_net_token('trafficstars', 'acc-2', 'rt-2', 86400, 'env-rt', 'rt-1'), 'acc-2');
+SELECT t.eq('в базе новая пара', (SELECT access_token||':'||refresh_token FROM opt.net_token WHERE network='trafficstars'), 'acc-2:rt-2');
+SELECT t.eq('второй запуск с устаревшим токеном получает свежий access_token', opt.save_net_token('trafficstars', 'acc-late', 'rt-late', 86400, 'env-rt', 'rt-1'), 'acc-2');
+SELECT t.eq('свежая пара не затёрта', (SELECT access_token||':'||refresh_token FROM opt.net_token WHERE network='trafficstars'), 'acc-2:rt-2');
+SELECT t.eq('смена токена в .env разрешает запись', opt.save_net_token('trafficstars', 'acc-3', 'rt-3', 86400, 'env-rt-new', 'rt-1'), 'acc-3');
+SELECT t.eq('без шестого аргумента пишется как раньше', opt.save_net_token('trafficstars', 'acc-4', 'rt-4', 86400, 'env-rt-new'), 'acc-4');
+SELECT t.eq('в базе записанная пара', (SELECT access_token||':'||refresh_token FROM opt.net_token WHERE network='trafficstars'), 'acc-4:rt-4');
+SELECT t.eq('сеть не прислала refresh token: остаётся тот, которым обновляли', opt.save_net_token('trafficstars', 'acc-5', '', 86400, 'env-rt-new', 'rt-4'), 'acc-5');
+SELECT t.eq('в базе тот же refresh token', (SELECT access_token||':'||refresh_token FROM opt.net_token WHERE network='trafficstars'), 'acc-5:rt-4');
+
+-- ===== коэффициент зоны: правку человека не затираем =====
+SELECT t.camp('9801','auto'); UPDATE opt.campaign_cfg SET coeff_scale=100 WHERE campaign_id='9801';
+SELECT t.eq('чтение зон записывает только состояние зон', opt.load_zone_coeff('9801', '{"items":[{"zone_id":"1:a","enabled":true,"coeff":50,"mode":"percent"},{"zone_id":"2:b","enabled":false,"coeff":"12.5","mode":"percent"}]}'), 2);
+SELECT t.eq('коэффициент, состояние и время чтения', (SELECT coeff_raw::text||'/'||enabled::text||'/'||(seen_at IS NOT NULL)::text FROM opt.zone_net WHERE campaign_id='9801' AND zone_id='1:a'), '50/true/true');
+SELECT t.eq('расход не тронут', (SELECT count(*) FROM opt.zone_spend WHERE campaign_id='9801'), 0::bigint);
+DO $$ BEGIN PERFORM opt.load_zone_coeff('9801', '{"error":"x"}'); PERFORM t.eq('чужой ответ чтения зон', ''::text, 'x'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('чужой ответ чтения зон', SQLERRM ~ 'неожиданный ответ чтения зон', true); END $$;
+DO $$ BEGIN PERFORM opt.load_zone_coeff('9801', '{"items":[{"zone_id":"3:c","enabled":true,"coeff":"abc"}]}'); PERFORM t.eq('нечисловой коэффициент называется', ''::text, 'x'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('нечисловой коэффициент называется', SQLERRM ~ 'кампания 9801.*зоны 3:c.*abc', true); END $$;
+-- решения рассчитаны по снимку: 50% -> 80% и 12,5% -> 30%
+INSERT INTO opt.decision(campaign_id,unit_id,action,rule,old_weight,new_weight,status) VALUES ('9801','1:a','weight','value_message',0.5,0.8,'queued'), ('9801','2:b','weight','value_message',0.125,0.3,'queued');
+-- человек поменял коэффициент первой зоны после решения
+SELECT opt.load_zone_coeff('9801', '{"items":[{"zone_id":"1:a","enabled":true,"coeff":90,"mode":"percent"}]}');
+SELECT t.eq('правку человека не затираем: выдаётся только вторая зона', (SELECT string_agg(d.unit_id, ',') FROM opt.claim_calls() c JOIN opt.decision d ON d.id=c.decision_id), '2:b');
+SELECT t.eq('решение по первой зоне закрыто с причиной', (SELECT status||':'||(api_response->>'why') FROM opt.decision WHERE campaign_id='9801' AND unit_id='1:a'), 'expired:коэффициент зоны сменил человек: в кабинете 0.9, решение исходило из 0.5');
+-- в кабинете уже целая ставка: это наша прошедшая запись, повтор выдаётся
+INSERT INTO opt.decision(campaign_id,unit_id,action,rule,old_weight,new_weight,status) VALUES ('9801','1:a','weight','value_message',0.5,0.8,'queued');
+SELECT opt.load_zone_coeff('9801', '{"items":[{"zone_id":"1:a","enabled":true,"coeff":80,"mode":"percent"}]}');
+SELECT t.eq('повтор нашей записи выдаётся', (SELECT string_agg(DISTINCT d.unit_id, ',') FROM opt.claim_calls() c JOIN opt.decision d ON d.id=c.decision_id), '1:a');
+
+-- ===== отчёт YouTarget: ошибка в числе называет кампанию, день и зону =====
+DO $$ BEGIN PERFORM opt.load_spend('9801', current_date-1, '{"items":[{"zone_id":"1:a","imps":"abc","advspent":"1"}]}'); PERFORM t.eq('нечисловые показы останавливают загрузку', ''::text, 'x'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('нечисловые показы останавливают загрузку', SQLERRM ~ 'кампания 9801.*зоны 1:a.*imps="abc"', true); END $$;
+DO $$ BEGIN PERFORM opt.load_spend('9801', current_date-1, '{"items":[{"zone_id":"1:a","imps":"10","advspent":"x"}]}'); PERFORM t.eq('нечисловой расход останавливает загрузку', ''::text, 'x'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('нечисловой расход останавливает загрузку', SQLERRM ~ 'advspent="x"', true); END $$;
+SELECT t.eq('после ошибки ничего не записано', (SELECT count(*) FROM opt.zone_spend WHERE campaign_id='9801'), 0::bigint);
+SELECT t.eq('хороший отчёт загружается', opt.load_spend('9801', current_date-1, '{"items":[{"zone_id":"1:a","imps":"100","advspent":"1.5","enabled":true,"coeff":80,"mode":"percent"}]}'), 1);
+SELECT t.eq('пустые показы по-прежнему дают ноль', opt.load_spend('9801', current_date-2, '{"items":[{"zone_id":"1:a","enabled":true,"advspent":"2"}]}'), 1);
+SELECT t.eq('ноль записан', (SELECT impressions::text||'/'||spend::text FROM opt.zone_spend WHERE campaign_id='9801' AND stat_date=current_date-2), '0/2.000000');

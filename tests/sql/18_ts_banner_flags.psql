@@ -1,0 +1,62 @@
+-- 021: флаги ограничений креативов TrafficStars: снимок, история, сообщения, строка для preflight
+SELECT opt.sync_config('{"ts_campaign_ids":"1723313,1723362","mode":"shadow","target_cac":"10","max_cac":"20"}');
+SELECT opt.load_ts_campaign('ts1723313', '{"name":"-1855-trs-preroll-us-mob-ios","countries":["us","GB"],"price":"1.5","active":true,"status":"running"}');
+SELECT t.eq('страны и имя кампании сохранены из карточки', (SELECT net_countries||'|'||net_name FROM opt.campaign_cfg WHERE campaign_id='ts1723313'), 'GB,US|-1855-trs-preroll-us-mob-ios');
+
+-- ===== первый снимок: база, сообщений нет =====
+\set s1 '{"statusCode":200,"body":{"count":2,"page":1,"page_count":1,"page_size":100,"response":[{"id":8800908,"status":"running","approved":"approved","limitations_flags":[334,47,229,253,294]},{"id":8800907,"status":"running","approved":"approved","limitations_flags":[47,229,253,294,334]}]}}'
+SELECT t.eq('первый снимок возвращает число креативов', opt.load_ts_banner_flags('ts1723313', :'s1'), 2);
+SELECT t.eq('флаги записаны по возрастанию и без повторов: порядок сети не важен', (SELECT string_agg(flags::text, ' ' ORDER BY banner_id) FROM opt.ts_banner_flags WHERE campaign_id='ts1723313'), '{47,229,253,294,334} {47,229,253,294,334}');
+SELECT t.eq('подпись креатива — страны кампании', (SELECT label FROM opt.ts_banner_flags WHERE banner_id=8800908), 'GB,US');
+SELECT t.eq('по первому снимку сообщений нет', (SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'tsflag:%'), 0::bigint);
+SELECT t.eq('по первому снимку истории нет', (SELECT count(*) FROM opt.ts_banner_flag_log), 0::bigint);
+SELECT t.eq('незнакомые ID попадают в справочник с пустым названием', (SELECT string_agg(flag_id::text||':'||coalesce(name,'?'), ' ' ORDER BY flag_id) FROM opt.ts_flag_ref), '47:? 229:? 253:? 294:? 334:?');
+-- 023: в сводке флаги идут по номеру; как текст «47» стояло бы после «334»
+SELECT t.eq('флаги в сводке идут по номеру, а не как текст', (SELECT flags FROM opt.v_ts_flags WHERE campaign_id='ts1723313'), '47 (название неизвестно), 229 (название неизвестно), 253 (название неизвестно), 294 (название неизвестно), 334 (название неизвестно)');
+SELECT t.eq('название неизвестного флага', opt.ts_flag_name(47), '47 (название неизвестно)');
+SELECT opt.load_ts_banner_flags('ts1723313', :'s1');
+SELECT t.eq('тот же снимок повторно: ни сообщений, ни истории', (SELECT count(*) FROM opt.ts_banner_flag_log) + (SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'tsflag:%'), 0::bigint);
+
+-- ===== изменения =====
+\set s2 '{"statusCode":200,"body":{"count":2,"page_count":1,"response":[{"id":8800908,"status":"running","approved":"approved","limitations_flags":[334,229,253,294]},{"id":8800907,"status":"running","approved":"approved","limitations_flags":[47,229,253,294,334]}]}}'
+SELECT t.eq('снят один флаг у одного креатива', opt.load_ts_banner_flags('ts1723313', :'s2'), 2);
+SELECT t.eq('история: строка о снятии', (SELECT banner_id||':'||flag_id||':'||action FROM opt.ts_banner_flag_log), '8800908:47:removed');
+SELECT t.eq('сообщение о снятии с неизвестным названием', (SELECT level||'|'||body FROM opt.outbox WHERE dedupe_key LIKE 'tsflag:%'), 'info|TrafficStars: с креатива 8800908 (GB,US) снят флаг 47 (название неизвестно)');
+-- поддержка назвала соответствие
+UPDATE opt.ts_flag_ref SET code='2.13', name='DeepFake', source='тест: письмо поддержки' WHERE flag_id=47;
+SELECT t.eq('название известного флага', opt.ts_flag_name(47), '2.13 DeepFake');
+\set s3 '{"statusCode":200,"body":{"count":3,"page_count":1,"response":[{"id":8800908,"status":"running","approved":"approved","limitations_flags":[334,229,253,294,47,999]},{"id":8800907,"status":"running","approved":"approved","limitations_flags":[229,253,294,334]},{"id":8800906,"status":"running","approved":"approved","limitations_flags":[47]}]}}'
+SELECT t.eq('три креатива: новый вошёл в базу', opt.load_ts_banner_flags('ts1723313', :'s3'), 3);
+SELECT t.eq('история: по строке на каждое снятие и появление', (SELECT string_agg(banner_id||':'||flag_id||':'||action, ' ' ORDER BY id) FROM opt.ts_banner_flag_log), '8800908:47:removed 8800908:47:added 8800908:999:added 8800907:47:removed');
+SELECT t.eq('сообщения: появление — warn, снятие известного флага называет код и название', (SELECT string_agg(level||'|'||body, ' / ' ORDER BY id) FROM opt.outbox WHERE dedupe_key LIKE 'tsflag:%'),
+  'info|TrafficStars: с креатива 8800908 (GB,US) снят флаг 47 (название неизвестно) / warn|TrafficStars: на креатив 8800908 (GB,US) поставлен флаг 2.13 DeepFake / warn|TrafficStars: на креатив 8800908 (GB,US) поставлен флаг 999 (название неизвестно) / info|TrafficStars: с креатива 8800907 (GB,US) снят флаг 2.13 DeepFake');
+SELECT opt.load_ts_banner_flags('ts1723313', :'s3');
+SELECT t.eq('второй прогон того же снимка не даёт дублей: история/сообщения', (SELECT count(*) FROM opt.ts_banner_flag_log) || '/' || (SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'tsflag:%'), '4/4');
+
+-- кампания без прочитанной карточки: подпись — номер кампании
+SELECT opt.load_ts_banner_flags('ts1723362', '{"statusCode":200,"body":{"page_count":1,"response":[{"id":8801178,"limitations_flags":[47]}]}}');
+SELECT t.eq('новый креатив в другой кампании — база без сообщений', (SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'tsflag:%'), 4::bigint);
+SELECT opt.load_ts_banner_flags('ts1723362', '{"statusCode":200,"body":{"page_count":1,"response":[{"id":8801178,"limitations_flags":[]}]}}');
+SELECT t.eq('без карточки кампании подпись — номер кампании', (SELECT body FROM opt.outbox WHERE dedupe_key LIKE 'tsflag:%' ORDER BY id DESC LIMIT 1), 'TrafficStars: с креатива 8801178 (ts1723362) снят флаг 2.13 DeepFake');
+
+-- ===== ошибки останавливают запись =====
+DO $$ BEGIN PERFORM opt.load_ts_banner_flags('ts1723313', '{"statusCode":null,"body":null,"error":"3 попытки: timeout of 20000ms exceeded"}'); PERFORM t.eq('сетевая ошибка', ''::text, 'x'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('сетевая ошибка', SQLERRM ~ 'кампания ts1723313: /v2/banners не прочитан \(3 попытки: timeout of 20000ms exceeded\)', true); END $$;
+DO $$ BEGIN PERFORM opt.load_ts_banner_flags('ts1723313', '{"statusCode":500,"body":{"detail":"oops"},"error":""}'); PERFORM t.eq('ошибка сети', ''::text, 'x'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('ошибка сети', SQLERRM ~ 'HTTP 500, ключи: detail', true); END $$;
+DO $$ BEGIN PERFORM opt.load_ts_banner_flags('ts1723313', '{"statusCode":200,"body":{"detail":"Not Found"},"error":""}'); PERFORM t.eq('ответ без списка креативов', ''::text, 'x'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('ответ без списка креативов', SQLERRM ~ 'HTTP 200, ключи: detail', true); END $$;
+DO $$ BEGIN PERFORM opt.load_ts_banner_flags('ts1723313', '{"statusCode":200,"body":{"page_count":1,"response":[{"id":"abc","limitations_flags":[]}]}}'); PERFORM t.eq('креатив без числового id', ''::text, 'x'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('креатив без числового id', SQLERRM ~ 'креатив без числового id', true); END $$;
+DO $$ BEGIN PERFORM opt.load_ts_banner_flags('ts1723313', '{"statusCode":200,"body":{"page_count":1,"response":[{"id":8800908,"limitations_flags":"47,229"}]}}'); PERFORM t.eq('флаги не массив', ''::text, 'x'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('флаги не массив', SQLERRM ~ 'креатив 8800908: limitations_flags не массив чисел', true); END $$;
+DO $$ BEGIN PERFORM opt.load_ts_banner_flags('ts1723313', '{"statusCode":200,"body":{"page_count":1,"response":[{"id":8800908,"limitations_flags":[47,"229"]}]}}'); PERFORM t.eq('флаг не число', ''::text, 'x'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('флаг не число', SQLERRM ~ 'limitations_flags не массив чисел', true); END $$;
+SELECT t.eq('после ошибок состояние и история не изменились: история/сообщения', (SELECT count(*) FROM opt.ts_banner_flag_log) || '/' || (SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'tsflag:%'), '5/5');
+
+-- ===== креативов больше, чем читается за раз =====
+SELECT t.eq('первая страница записывается и при второй странице', opt.load_ts_banner_flags('ts1723313', '{"statusCode":200,"body":{"count":150,"page_count":2,"page_size":100,"response":[{"id":8800908,"limitations_flags":[47,229,253,294,334,999]}]}}'), 1);
+SELECT t.eq('предупреждение о второй странице', (SELECT level||'|'||dedupe_key||'|'||(body LIKE 'TrafficStars, кампания ts1723313: креативов 150, за раз читается 100. Флаги ограничений прочитаны только у первой страницы.%')::text FROM opt.outbox WHERE dedupe_key LIKE 'tsflags-page:%'), 'warn|tsflags-page:ts1723313:' || current_date || '|true');
+SELECT opt.load_ts_banner_flags('ts1723313', '{"statusCode":200,"body":{"count":150,"page_count":2,"page_size":100,"response":[{"id":8800908,"limitations_flags":[47,229,253,294,334,999]}]}}');
+SELECT t.eq('предупреждение о второй странице приходит раз в день', (SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'tsflags-page:%'), 1::bigint);
+
+-- ===== сводка для preflight =====
+SELECT t.eq('сводка по кампаниям', (SELECT string_agg(net_id||'/'||label||'/'||banners||'/'||flagged, ' ' ORDER BY campaign_id) FROM opt.v_ts_flags), '1723313/GB,US/3/3 1723362/ts1723362/1/0');
+SELECT t.eq('строка для preflight (без времени сбора)', (SELECT regexp_replace(opt.ts_flags_line(), ' \(сбор [^)]*\)', '')),
+  'TrafficStars: флаги ограничений креативов: 1723313 (GB,US): креативов 3, с флагами 3: 2.13 DeepFake, 229 (название неизвестно), 253 (название неизвестно), 294 (название неизвестно), 334 (название неизвестно), 999 (название неизвестно); 1723362 (ts1723362): креативов 1, с флагами 0. Названия не известны у флагов: 229, 253, 294, 334, 999');
+SELECT opt.sync_config('{"ts_campaign_ids":"1723313","mode":"shadow","target_cac":"10","max_cac":"20"}');
+SELECT t.eq('кампания, убранная из .env, выпадает из сводки', (SELECT string_agg(net_id, ' ' ORDER BY campaign_id) FROM opt.v_ts_flags), '1723313');

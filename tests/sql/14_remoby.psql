@@ -1,0 +1,66 @@
+-- Remoby: пятая сеть, префикс rm, зона = traffic_unit_id (Binom Remoby_9: token_1 = TrafficUnitID, token_6 = CampaignID)
+\set cfg '{"campaign_ids":"77","re_campaign_ids":"500","ts_campaign_ids":"1723313","kd_campaign_ids":"123456","rm_campaign_ids":"19248528, rm555","base_cpm":"1.5","mode":"shadow","target_cac":"10","max_cac":"20"}'
+
+-- ===== настройки
+SELECT t.eq('пять сетей одним вызовом', opt.sync_config(:'cfg'), 6);
+SELECT t.eq('префикс rm и net_id', (SELECT string_agg(campaign_id||'='||network||':'||net_id, ' ' ORDER BY campaign_id) FROM opt.campaign_cfg WHERE network='remoby'), 'rm19248528=remoby:19248528 rm555=remoby:555');
+SELECT t.eq('Kadam не задет', (SELECT string_agg(campaign_id||'='||net_id, ' ' ORDER BY campaign_id) FROM opt.campaign_cfg WHERE network='kadam'), 'kd123456=123456');
+SELECT t.eq('TrafficStars не задет', (SELECT string_agg(campaign_id||'='||net_id, ' ' ORDER BY campaign_id) FROM opt.campaign_cfg WHERE network='trafficstars'), 'ts1723313=1723313');
+SELECT t.eq('имя сети', opt.net_name('remoby'), 'Remoby');
+SELECT t.eq('coeff_scale = 1', (SELECT coeff_scale FROM opt.campaign_cfg WHERE campaign_id='rm19248528'), 1::float8);
+SELECT t.eq('режим shadow', (SELECT mode FROM opt.campaign_cfg WHERE campaign_id='rm19248528'), 'shadow');
+DO $$ BEGIN PERFORM opt.sync_config('{"rm_campaign_ids":"bad!"}'); PERFORM t.eq('ошибка называет REMOBY_CAMPAIGN_IDS', ''::text, 'x'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('ошибка называет REMOBY_CAMPAIGN_IDS', SQLERRM ~ 'REMOBY_CAMPAIGN_IDS', true); END $$;
+
+-- вызов без ключа rm_campaign_ids не выключает Remoby
+SELECT opt.sync_config('{"campaign_ids":"77","ts_campaign_ids":"1723313","kd_campaign_ids":"123456","mode":"shadow"}');
+SELECT t.eq('без ключа rm кампании Remoby остаются', (SELECT count(*) FROM opt.campaign_cfg WHERE network='remoby' AND managed), 2::bigint);
+SELECT opt.sync_config(:'cfg'::jsonb || '{"rm_base_cpm":"0.8","rm_max_cpm":"2"}'::jsonb);
+SELECT t.eq('REMOBY_BASE_CPM и REMOBY_MAX_CPM', (SELECT base_cpm::text||'/'||max_cpm::text FROM opt.campaign_cfg WHERE campaign_id='rm555'), '0.8/2');
+
+-- формат трафика Kadam (016) работает и после 017
+SELECT opt.sync_config(:'cfg'::jsonb || '{"campaign_traffic_type":"kd123456:preroll"}'::jsonb);
+SELECT t.eq('CAMPAIGN_TRAFFIC_TYPE для Kadam', (SELECT traffic_type FROM opt.campaign_cfg WHERE campaign_id='kd123456'), 'preroll');
+
+-- ===== чей лид / визит
+SELECT t.eq('rm в номере кампании', opt.campaign_of('rm19248528', '5001'), 'rm19248528');
+SELECT t.eq('сырой номер Remoby', opt.campaign_of('19248528', '5001'), 'rm19248528');
+SELECT t.eq('сырой номер Kadam по-прежнему kd', opt.campaign_of('123456', '212356'), 'kd123456');
+SELECT opt.ingest('RM-L1', 'rm19248528', '5001', now(), 'lead', 'rmc1', now());
+SELECT t.eq('лид привязан к rm19248528 и зоне', (SELECT campaign_id||'/'||zone_id FROM opt.click WHERE subid='RM-L1'), 'rm19248528/5001');
+SELECT opt.load_visits('rm19248528', current_date-1, '{"rows":[{"z":"5001","k":"rm19248528","clicks":42,"lp_clicks":10},{"z":"5002","k":"19248528","clicks":8,"lp_clicks":2}],"total":2}', 'z', 'k');
+SELECT t.eq('визиты Binom привязаны к rm19248528', (SELECT string_agg(zone_id||':'||visits, ' ' ORDER BY zone_id) FROM opt.zone_visit WHERE campaign_id='rm19248528'), '5001:42 5002:8');
+
+-- ===== расход по traffic unit
+SELECT t.eq('30 дней на первый сбор', (SELECT count(*) FROM opt.rm_days() WHERE campaign_id='rm19248528'), 30::bigint);
+SELECT opt.load_rm_campaign('rm19248528', '{"items":[{"id":19248528,"name":"US onclick","status":"active","managed_type":"self_service","pricing_model":"cpm","price":1.2,"limit_daily_budget":25}],"limit":100,"offset":0,"total":1}', 'UTC');
+SELECT t.eq('карточка: модель cpm, ставка, лимит', (SELECT net_pay_model||'/'||net_cpm::text||'/'||day_limit::text FROM opt.campaign_cfg WHERE campaign_id='rm19248528'), 'cpm/1.2/25');
+SELECT t.eq('self_service можно менять', (SELECT net_editable FROM opt.campaign_cfg WHERE campaign_id='rm19248528'), true);
+SELECT opt.load_rm_campaign('rm555', '{"items":[{"id":555,"name":"Campaign_555","status":"paused","managed_type":"managed"}]}', 'UTC');
+SELECT t.eq('managed: менять нельзя', (SELECT net_editable FROM opt.campaign_cfg WHERE campaign_id='rm555'), false);
+
+SELECT t.eq('загрузка stats', opt.load_rm_spend('rm19248528', current_date-1, '{"rows":[{"placement_id":5001,"traffic_unit_id":81000291,"impressions":5000,"clicks":120,"cost":6.0},{"placement_id":5002,"traffic_unit_id":81000291,"impressions":100,"clicks":2,"cost":0.1},{"placement_id":5002,"traffic_unit_id":81000276,"impressions":800,"clicks":10,"cost":0.4},{"placement_id":0,"traffic_unit_id":0,"impressions":10,"clicks":1,"cost":0.05}],"truncated":false,"excluded_traffic_units":["81000276"]}'), 3);
+SELECT t.eq('расход traffic unit записан, placement сложены', (SELECT string_agg(zone_id||':'||round(spend,2)::text, ' ' ORDER BY zone_id) FROM opt.zone_spend WHERE campaign_id='rm19248528' AND stat_date=current_date-1), ':0.05 81000276:0.40 81000291:6.10');
+SELECT t.eq('показы traffic unit сложены', (SELECT impressions FROM opt.zone_spend WHERE campaign_id='rm19248528' AND zone_id='81000291' AND stat_date=current_date-1), 5100::bigint);
+SELECT t.eq('итог дня в campaign_spend', (SELECT round(spend::numeric, 2)::text FROM opt.campaign_spend WHERE campaign_id='rm19248528' AND stat_date=current_date-1), '6.55');
+SELECT t.eq('исключённый traffic unit отмечен', (SELECT enabled FROM opt.zone_net WHERE campaign_id='rm19248528' AND zone_id='81000276'), false);
+SELECT t.eq('обычный traffic unit включён', (SELECT enabled FROM opt.zone_net WHERE campaign_id='rm19248528' AND zone_id='81000291'), true);
+
+SELECT t.eq('день перезаписан', opt.load_rm_spend('rm19248528', current_date-1, '{"rows":[{"placement_id":5001,"traffic_unit_id":1,"impressions":10,"clicks":1,"cost":0.02}],"truncated":false}'), 1);
+SELECT t.eq('после перезаписи одна зона', (SELECT string_agg(zone_id||':'||round(spend,2)::text, ' ' ORDER BY zone_id) FROM opt.zone_spend WHERE campaign_id='rm19248528' AND stat_date=current_date-1), '1:0.02');
+SELECT t.eq('пустой ответ обнуляет день', opt.load_rm_spend('rm19248528', current_date-1, '{"rows":[],"truncated":false}'), 0);
+SELECT t.eq('итог пустого дня 0', (SELECT round(spend::numeric,2)::text FROM opt.campaign_spend WHERE campaign_id='rm19248528' AND stat_date=current_date-1), '0.00');
+
+-- обрезанный ответ не затирает день
+SELECT opt.load_rm_spend('rm555', current_date-1, '{"rows":[{"placement_id":9,"traffic_unit_id":1,"impressions":1,"cost":1}],"truncated":false}');
+SELECT opt.load_rm_spend('rm555', current_date-1, '{"rows":[{"placement_id":9,"traffic_unit_id":1,"impressions":1,"cost":9}],"truncated":true}');
+SELECT t.eq('обрезанный ответ не затёр день', (SELECT round(spend::numeric,2)::text FROM opt.zone_spend WHERE campaign_id='rm555' AND zone_id='1' AND stat_date=current_date-1), '1.00');
+DO $$ BEGIN PERFORM opt.load_rm_spend('rm555', current_date, '{"type":"about:blank","title":"Unauthorized","status":401}'); PERFORM t.eq('ошибка Remoby не пишется', ''::text, 'x'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('ошибка Remoby не пишется', SQLERRM ~ 'Remoby', true); END $$;
+
+SELECT opt.mark_spend_loaded('rm19248528');
+SELECT t.eq('после загрузки 4 дня', (SELECT count(*) FROM opt.rm_days() WHERE campaign_id='rm19248528'), 4::bigint);
+
+-- пустой rm_campaign_ids выключает Remoby
+SELECT opt.sync_config('{"ts_campaign_ids":"1723313","kd_campaign_ids":"123456","rm_campaign_ids":"","mode":"shadow"}');
+SELECT t.eq('пустой REMOBY_CAMPAIGN_IDS выключает Remoby', (SELECT count(*) FROM opt.campaign_cfg WHERE network='remoby' AND managed), 0::bigint);
+SELECT t.eq('Kadam остался', (SELECT managed FROM opt.campaign_cfg WHERE campaign_id='kd123456'), true);
+SELECT t.eq('TrafficStars остался', (SELECT managed FROM opt.campaign_cfg WHERE campaign_id='ts1723313'), true);

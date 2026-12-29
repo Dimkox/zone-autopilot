@@ -4,3 +4,19 @@
 backups/
 *.log
 node_modules/
+
+# Local credentials and server access
+.env
+.env.*
+!.env.example
+server-access/
+id_ed25519*
+id_rsa*
+id_ecdsa*
+*.pem
+*.key
+*.ppk
+*.p12
+*.pfx
+*_api_key
+*_token
