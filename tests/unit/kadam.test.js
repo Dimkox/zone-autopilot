@@ -108,3 +108,28 @@ describe('Kadam workflow and Binom join', () => {
     assert.ok(b.includes('$json.zone_token'));
   });
 });
+
+describe('Kadam traffic type configuration', () => {
+  const fs = require('node:fs');
+  const root = __dirname + '/../../';
+  it('every sync_config caller passes CAMPAIGN_TRAFFIC_TYPE', () => {
+    let count = 0;
+    for (const f of fs.readdirSync(root + 'n8n/workflows')) {
+      const w = JSON.parse(fs.readFileSync(root + 'n8n/workflows/' + f, 'utf8'));
+      for (const n of w.nodes || []) {
+        if ((n.parameters?.query || '').includes('sync_config')) {
+          const expr = n.parameters.options.queryReplacement;
+          count++;
+          assert.ok(expr.includes("campaign_traffic_type: $env.CAMPAIGN_TRAFFIC_TYPE || ''"), f);
+          const body = expr.slice(expr.indexOf("{{") + 2, expr.lastIndexOf("}}")).trim();
+          const run = new Function('$env', 'return (' + body + ');');
+          const value = JSON.parse(run({ CAMPAIGN_TRAFFIC_TYPE: 'kd985197:preroll' })[0]);
+          assert.equal(value.campaign_traffic_type, 'kd985197:preroll');
+          assert.equal(JSON.parse(run({})[0]).campaign_traffic_type, '');
+        }
+      }
+    }
+    assert.equal(count, 6);
+    assert.ok(fs.readFileSync(root + 'docker-compose.yml', 'utf8').includes(String.fromCharCode(36) + '{CAMPAIGN_TRAFFIC_TYPE:-}'));
+  });
+});
