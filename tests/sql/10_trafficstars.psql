@@ -1,0 +1,37 @@
+-- TrafficStars: третья сеть (только чтение / shadow), префикс ts, кэш и ротация токенов, сводка с Binom
+set cfg '{"campaign_ids":"77","re_campaign_ids":"500","ts_campaign_ids":"1723313, ts999","base_cpm":"1.5","mode":"shadow","target_cac":"10","max_cac":"20"}'
+
+-- ===== настройки
+SELECT t.eq('три сети одним вызовом', opt.sync_config(:'cfg'), 4);
+SELECT t.eq('префикс ts и net_id', (SELECT string_agg(campaign_id||'='||network||':'||net_id, ' ' ORDER BY campaign_id) FROM opt.campaign_cfg WHERE network='trafficstars'), 'ts1723313=trafficstars:1723313 ts999=trafficstars:999');
+SELECT t.eq('имя сети', opt.net_name('trafficstars'), 'TrafficStars');
+SELECT t.eq('coeff_scale = 1', (SELECT coeff_scale FROM opt.campaign_cfg WHERE campaign_id='ts1723313'), 1::float8);
+DO $$ BEGIN PERFORM opt.sync_config('{"ts_campaign_ids":"bad!"}'); PERFORM t.eq('ошибка называет TRAFFICSTARS_CAMPAIGN_IDS', ''::text, 'x'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('ошибка называет TRAFFICSTARS_CAMPAIGN_IDS', SQLERRM ~ 'TRAFFICSTARS_CAMPAIGN_IDS', true); END $$;
+
+-- ===== чей лид / визит (Binom 1855:ts1723313 и сырой campid=1723313)
+SELECT opt.sync_config(:'cfg');
+SELECT t.eq('ts в номере кампании', opt.campaign_of('ts1723313', '4844373'), 'ts1723313');
+SELECT t.eq('сырой номер TrafficStars', opt.campaign_of('1723313', '4844373'), 'ts1723313');
+SELECT opt.ingest('TS-L1', 'ts1723313', '4844373', now(), 'lead', 'tsc1', now());
+SELECT t.eq('лид привязан к ts1723313 и spot_id', (SELECT campaign_id||'/'||zone_id FROM opt.click WHERE subid='TS-L1'), 'ts1723313/4844373');
+SELECT opt.load_visits('ts1723313', current_date-1, '{"rows":[{"z":"4844373","k":"ts1723313","clicks":42,"lp_clicks":10},{"z":"4844374","k":"1723313","clicks":8,"lp_clicks":2}],"total":2}', 'z', 'k');
+SELECT t.eq('визиты Binom привязаны к ts1723313', (SELECT string_agg(zone_id||':'||visits, ' ' ORDER BY zone_id) FROM opt.zone_visit WHERE campaign_id='ts1723313'), '4844373:42 4844374:8');
+
+-- ===== кэш и ротация refresh_token
+SELECT t.eq('первый вызов требует рефреш', (SELECT needs_refresh||':'||refresh_token FROM opt.get_net_token('trafficstars', 'env-rt-1')), 'true:env-rt-1');
+SELECT t.eq('сохранение токена возвращает access_token', opt.save_net_token('trafficstars', 'acc-1', 'rot-rt-2', 86400, 'env-rt-1'), 'acc-1');
+SELECT t.eq('кэш отдаёт access_token без рефреша', (SELECT needs_refresh||':'||access_token||':'||refresh_token FROM opt.get_net_token('trafficstars', 'env-rt-1')), 'false:acc-1:rot-rt-2');
+UPDATE opt.net_token SET expires_at = now() + interval '10 minutes' WHERE network='trafficstars';
+SELECT t.eq('перед истечением требует рефреш с ротированным токеном', (SELECT needs_refresh||':'||refresh_token FROM opt.get_net_token('trafficstars', 'env-rt-1')), 'true:rot-rt-2');
+SELECT t.eq('смена .env токена сбрасывает кэш', (SELECT needs_refresh||':'||refresh_token FROM opt.get_net_token('trafficstars', 'env-rt-new')), 'true:env-rt-new');
+
+-- ===== расход by-spot и карточка кампании
+SELECT t.eq('30 дней на первый сбор', (SELECT count(*) FROM opt.ts_days() WHERE campaign_id='ts1723313'), 30::bigint);
+SELECT t.eq('загрузка by-spot массива', opt.load_ts_spend('ts1723313', current_date-1, '[{"spot_id":4844373,"impressions":24081,"clicks":2327,"amount":78.726406},{"spot_id":"","impressions":100,"amount":0.25}]'), 2);
+SELECT t.eq('итог дня в campaign_spend', (SELECT round(spend::numeric, 2)::text FROM opt.campaign_spend WHERE campaign_id='ts1723313' AND stat_date=current_date-1), '78.98');
+SELECT t.eq('пустой массив by-spot', opt.load_ts_spend('ts1723313', current_date, '[]'), 0);
+SELECT opt.load_ts_campaign('ts1723313', '{"id":1723313,"active":true,"status":"unapproved","price":1.006,"max_daily":50,"exclude_spots":[9999]}');
+SELECT t.eq('карточка обновила ставку и лимит', (SELECT net_cpm::text||'/'||day_limit::text FROM opt.campaign_cfg WHERE campaign_id='ts1723313'), '1.006/50');
+SELECT t.eq('zone_net заполнен из zone_spend', (SELECT enabled FROM opt.zone_net WHERE campaign_id='ts1723313' AND zone_id='4844373'), true);
+SELECT opt.mark_spend_loaded('ts1723313');
+SELECT t.eq('после загрузки 4 дня', (SELECT count(*) FROM opt.ts_days() WHERE campaign_id='ts1723313'), 4::bigint);

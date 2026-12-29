@@ -1,0 +1,610 @@
+{
+  "id": "zaCollectTs00001",
+  "name": "26 Сбор: TrafficStars",
+  "active": true,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Moscow",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": false,
+    "executionTimeout": 1500,
+    "errorWorkflow": "zaErrors00000001"
+  },
+  "nodes": [
+    {
+      "id": "ts-sched",
+      "name": "Каждый час :23",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "triggerAtMinute": 23
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ts-manual",
+      "name": "Запустить сейчас",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        180
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "ts-sync",
+      "name": "Настройки из .env",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        240,
+        80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.sync_config($1::jsonb) AS campaigns",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify({campaign_ids: $env.YOUTARGET_CAMPAIGN_IDS, re_campaign_ids: $env.REACHEFFECT_CAMPAIGN_IDS, ts_campaign_ids: $env.TRAFFICSTARS_CAMPAIGN_IDS, mode: $env.OPTIMIZER_MODE, target_lead: $env.TARGET_LEAD, target_qual: $env.TARGET_QUAL, target_cac: $env.TARGET_CAC, max_cac: $env.MAX_CAC, base_cpm: $env.BASE_CPM, max_cpm: $env.MAX_CPM, re_base_cpm: $env.REACHEFFECT_BASE_CPM, re_max_cpm: $env.REACHEFFECT_MAX_CPM, ts_base_cpm: $env.TRAFFICSTARS_BASE_CPM, ts_max_cpm: $env.TRAFFICSTARS_MAX_CPM, holdout_percent: $env.HOLDOUT_PERCENT})] }}"
+        }
+      }
+    },
+    {
+      "id": "ts-check-camps",
+      "name": "Есть кампании TS",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        460,
+        80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "alwaysOutputData": true,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT count(*)::int AS cnt FROM opt.campaign_cfg WHERE network='trafficstars' AND mode <> 'off'"
+      }
+    },
+    {
+      "id": "ts-if-enabled",
+      "name": "Сеть включена",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        680,
+        80
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "version": 2,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c-cnt",
+              "leftValue": "={{ Number($json.cnt || 0) }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            },
+            {
+              "id": "c-tok",
+              "leftValue": "={{ ($env.TRAFFICSTARS_REFRESH_TOKEN || '').trim() }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ts-get-tok",
+      "name": "Проверить токен",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        900,
+        80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT access_token, refresh_token, needs_refresh FROM opt.get_net_token('trafficstars', $1)",
+        "options": {
+          "queryReplacement": "={{ [$env.TRAFFICSTARS_REFRESH_TOKEN || ''] }}"
+        }
+      }
+    },
+    {
+      "id": "ts-if-refresh",
+      "name": "Нужен рефреш",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1120,
+        80
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "version": 2,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c-ref",
+              "leftValue": "={{ Boolean($json.needs_refresh) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "ts-auth-http",
+      "name": "Обновить токен",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1340,
+        0
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.TRAFFICSTARS_API_URL || 'https://api.trafficstars.com').replace(/\\/+$/, '') }}/v1/auth/token",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "grant_type",
+              "value": "refresh_token"
+            },
+            {
+              "name": "refresh_token",
+              "value": "={{ $json.refresh_token }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 20000
+        }
+      }
+    },
+    {
+      "id": "ts-save-tok",
+      "name": "Сохранить токен",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1560,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.save_net_token('trafficstars', $1, $2, $3::int, $4) AS access_token",
+        "options": {
+          "queryReplacement": "={{ [$json.access_token || '', $json.refresh_token || '', Number($json.expires_in || 86400), $env.TRAFFICSTARS_REFRESH_TOKEN || ''] }}"
+        }
+      }
+    },
+    {
+      "id": "ts-token-ready",
+      "name": "Актуальный токен",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1780,
+        80
+      ],
+      "parameters": {
+        "jsCode": "const t = $input.first()?.json?.access_token;\nif (!t) throw new Error('TrafficStars: отсутствует access_token');\nreturn [{ json: { access_token: t } }];"
+      }
+    },
+    {
+      "id": "ts-days",
+      "name": "Кампании и дни",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2000,
+        80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT campaign_id, net_id, day FROM opt.ts_days()"
+      }
+    },
+    {
+      "id": "ts-by-spot",
+      "name": "Расход по площадкам",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2220,
+        80
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($env.TRAFFICSTARS_API_URL || 'https://api.trafficstars.com').replace(/\\/+$/, '') }}/v1.1/advertiser/custom/report/by-spot",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "campaign_id",
+              "value": "={{ $json.net_id }}"
+            },
+            {
+              "name": "date_from",
+              "value": "={{ $json.day }}"
+            },
+            {
+              "name": "date_to",
+              "value": "={{ $json.day }}"
+            }
+          ]
+        },
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Актуальный токен').first().json.access_token }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000,
+          "response": {
+            "response": {
+              "fullResponse": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ts-save-spend",
+      "name": "Записать расход",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2440,
+        80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.load_ts_spend($1, $2::date, $3::jsonb) AS spots",
+        "options": {
+          "queryReplacement": "={{ [$('Кампании и дни').item.json.campaign_id, $('Кампании и дни').item.json.day, JSON.stringify($json.body ?? [])] }}"
+        }
+      }
+    },
+    {
+      "id": "ts-camps",
+      "name": "Кампании",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2660,
+        80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "executeOnce": true,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT campaign_id, net_id FROM opt.campaign_cfg WHERE network='trafficstars' AND mode <> 'off' ORDER BY 1"
+      }
+    },
+    {
+      "id": "ts-card-http",
+      "name": "Карточка кампании",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2880,
+        80
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($env.TRAFFICSTARS_API_URL || 'https://api.trafficstars.com').replace(/\\/+$/, '') }}/v1.1/campaigns/{{ $json.net_id }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $('Актуальный токен').first().json.access_token }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "fullResponse": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "ts-finish",
+      "name": "Загрузка завершена",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        3100,
+        80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.load_ts_campaign($1, $2::jsonb), opt.mark_spend_loaded($1)",
+        "options": {
+          "queryReplacement": "={{ [$('Кампании').item.json.campaign_id, JSON.stringify($json.body ?? {})] }}"
+        }
+      }
+    },
+    {
+      "id": "ts-note",
+      "name": "О воркфлоу",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        320
+      ],
+      "parameters": {
+        "width": 520,
+        "height": 150,
+        "content": "## Сбор TrafficStars (только чтение)\nКэширует access_token (TTL 24ч) и сохраняет ротированный refresh_token в opt.net_token.\nЧитает расход по площадкам (/v1.1/advertiser/custom/report/by-spot) и карточку кампании (/v1.1/campaigns/{id}).\nЗаписи в TrafficStars (ставки, паузы, исключения) здесь нет."
+      }
+    }
+  ],
+  "connections": {
+    "Каждый час :23": {
+      "main": [
+        [
+          {
+            "node": "Настройки из .env",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Запустить сейчас": {
+      "main": [
+        [
+          {
+            "node": "Настройки из .env",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Настройки из .env": {
+      "main": [
+        [
+          {
+            "node": "Есть кампании TS",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть кампании TS": {
+      "main": [
+        [
+          {
+            "node": "Сеть включена",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Сеть включена": {
+      "main": [
+        [
+          {
+            "node": "Проверить токен",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Проверить токен": {
+      "main": [
+        [
+          {
+            "node": "Нужен рефреш",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Нужен рефреш": {
+      "main": [
+        [
+          {
+            "node": "Обновить токен",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Актуальный токен",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Обновить токен": {
+      "main": [
+        [
+          {
+            "node": "Сохранить токен",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Сохранить токен": {
+      "main": [
+        [
+          {
+            "node": "Актуальный токен",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Актуальный токен": {
+      "main": [
+        [
+          {
+            "node": "Кампании и дни",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Кампании и дни": {
+      "main": [
+        [
+          {
+            "node": "Расход по площадкам",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Расход по площадкам": {
+      "main": [
+        [
+          {
+            "node": "Записать расход",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Записать расход": {
+      "main": [
+        [
+          {
+            "node": "Кампании",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Кампании": {
+      "main": [
+        [
+          {
+            "node": "Карточка кампании",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Карточка кампании": {
+      "main": [
+        [
+          {
+            "node": "Загрузка завершена",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  }
+}

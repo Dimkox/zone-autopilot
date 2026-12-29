@@ -7,10 +7,15 @@ const msk = n => new Date(Date.now() + 3 * 36e5 - n * 864e5).toISOString().slice
 const ids = (s, cut) => (s || '').split(',').map(x => x.trim().replace(cut || '', '')).filter(Boolean);
 const NEED = ['account.read', 'stats.read', 'campaigns.read', 'campaigns.toggle', 'creatives.read', 'tracking.read', 'tracking.write'];
 (async () => {
-  const YT = ids(E.YOUTARGET_CAMPAIGN_IDS), RE = ids(E.REACHEFFECT_CAMPAIGN_IDS, /^re/);
-  if (!YT.length && !RE.length) say('НЕТ', 'нет ни одной кампании: заполните YOUTARGET_CAMPAIGN_IDS или REACHEFFECT_CAMPAIGN_IDS');
+  const YT = ids(E.YOUTARGET_CAMPAIGN_IDS), RE = ids(E.REACHEFFECT_CAMPAIGN_IDS, /^re/), TS = ids(E.TRAFFICSTARS_CAMPAIGN_IDS, /^ts/);
+  if (!YT.length && !RE.length && !TS.length) say('НЕТ', 'нет ни одной кампании: заполните YOUTARGET_CAMPAIGN_IDS, REACHEFFECT_CAMPAIGN_IDS или TRAFFICSTARS_CAMPAIGN_IDS');
   if (E.YOUTARGET_API_TOKEN && !YT.length) say('!', 'YouTarget: ключ есть, а YOUTARGET_CAMPAIGN_IDS пуст. Эта сеть не управляется');
   if (E.REACHEFFECT_API_KEY && !RE.length) say('!', 'ReachEffect: ключ есть, а REACHEFFECT_CAMPAIGN_IDS пуст. Эта сеть не управляется');
+  if (E.TRAFFICSTARS_REFRESH_TOKEN && !TS.length) say('!', 'TrafficStars: токен есть, а TRAFFICSTARS_CAMPAIGN_IDS пуст. Эта сеть не собирается');
+  if (TS.length) {
+    if (!E.TRAFFICSTARS_REFRESH_TOKEN) say('НЕТ', 'TrafficStars: заданы TRAFFICSTARS_CAMPAIGN_IDS, но TRAFFICSTARS_REFRESH_TOKEN пуст');
+    else say('ок', `TrafficStars: токен задан, кампаний ${TS.length} (${TS.join(', ')}), режим только чтение (ротация refresh_token в БД)`);
+  }
   const yt = { headers: { Authorization: `Token ${E.YOUTARGET_API_TOKEN}` } };
   for (const id of YT) await safe(`YouTarget ${id}`, async () => {
     const c = await call(`${E.YOUTARGET_API_URL}/campaigns/${id}`, yt);
