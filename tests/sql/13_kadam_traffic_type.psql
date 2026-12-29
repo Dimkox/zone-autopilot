@@ -1,0 +1,49 @@
+-- Kadam: видео = preroll; явная настройка и сохранение после sync_config
+\set cfg '{"ts_campaign_ids":"1723313","kd_campaign_ids":"985197,777,888","mode":"shadow","target_lead":"1.5","target_cac":"10","max_cac":"20"}'
+SELECT opt.sync_config(:'cfg');
+SELECT t.eq('до загрузки новый Kadam = popunder', (SELECT traffic_type FROM opt.campaign_cfg WHERE campaign_id='kd777'), 'popunder');
+
+SELECT opt.load_kd_campaign('kd985197','{"success":true,"data":{"id":985197,"type":70,"videoFormats":["instream"],"cpType":0,"status":20,"dayMoneyLimit":25,"bids":[{"bid":0.0015,"countries":[34]}]}}','UTC');
+SELECT t.eq('видео Kadam = preroll', (SELECT traffic_type FROM opt.campaign_cfg WHERE campaign_id='kd985197'), 'preroll');
+SELECT opt.load_kd_campaign('kd777','{"data":{"id":777,"type":40,"status":0}}');
+SELECT t.eq('попандер Kadam = popunder', (SELECT traffic_type FROM opt.campaign_cfg WHERE campaign_id='kd777'), 'popunder');
+
+SELECT opt.sync_config(:'cfg');
+SELECT opt.sync_config('{"ts_campaign_ids":"1723313","mode":"shadow"}');
+UPDATE opt.campaign_cfg SET traffic_type='popunder' WHERE campaign_id='kd985197';
+SELECT opt.sync_config(:'cfg');
+SELECT t.eq('после sync видео осталось preroll', (SELECT traffic_type FROM opt.campaign_cfg WHERE campaign_id='kd985197'), 'preroll');
+SELECT opt.load_kd_campaign('kd985197','{"data":{"id":985197,"cpType":0}}');
+SELECT opt.load_kd_campaign('kd985197','{"success":false,"data":{"id":985197,"type":40}}');
+SELECT t.eq('неполная или ошибочная карточка не меняет формат', (SELECT traffic_type FROM opt.campaign_cfg WHERE campaign_id='kd985197'), 'preroll');
+
+SELECT opt.ingest('KDP-1','kd985197','123',now(),'registration','kdp1',now());
+SELECT t.eq('регистрация Kadam preroll = лид', (SELECT string_agg(type,',' ORDER BY type) FROM opt.event WHERE subid='KDP-1'),'message');
+SELECT opt.ingest('KDP-2','kd777','123',now(),'registration','kdp2',now());
+SELECT t.eq('регистрация Kadam popunder = квалификация', (SELECT string_agg(type,',' ORDER BY type) FROM opt.event WHERE subid='KDP-2'),'message,qualified');
+
+SELECT opt.sync_config(:'cfg'::jsonb || '{"kd_campaign_ids":"985197,777,888,999","campaign_traffic_type":"kd999:preroll, kd985197:popunder"}'::jsonb);
+SELECT t.eq('явная настройка для новой кампании', (SELECT traffic_type FROM opt.campaign_cfg WHERE campaign_id='kd999'),'preroll');
+SELECT t.eq('явная настройка имеет приоритет', (SELECT traffic_type FROM opt.campaign_cfg WHERE campaign_id='kd985197'),'popunder');
+SELECT opt.load_kd_campaign('kd985197','{"data":{"id":985197,"type":70}}');
+SELECT t.eq('карточка не затирает явную настройку', (SELECT traffic_type FROM opt.campaign_cfg WHERE campaign_id='kd985197'),'popunder');
+SELECT opt.sync_config(:'cfg');
+SELECT t.eq('старый вызов сохраняет явную настройку', (SELECT traffic_type FROM opt.campaign_cfg WHERE campaign_id='kd985197'),'popunder');
+
+DO $$ BEGIN
+  PERFORM opt.sync_config('{"kd_campaign_ids":"985197","campaign_traffic_type":"kd985197:wrong"}');
+  PERFORM t.eq('ошибка формата',true,false);
+EXCEPTION WHEN raise_exception THEN
+  PERFORM t.eq('ошибка называет CAMPAIGN_TRAFFIC_TYPE',SQLERRM ~ 'CAMPAIGN_TRAFFIC_TYPE',true);
+END $$;
+
+SELECT opt.sync_config(:'cfg'::jsonb || '{"campaign_traffic_type":""}'::jsonb);
+SELECT t.eq('без явной настройки снова формат из Kadam', (SELECT traffic_type FROM opt.campaign_cfg WHERE campaign_id='kd985197'),'preroll');
+SELECT t.eq('без карточки и настройки = popunder', (SELECT traffic_type FROM opt.campaign_cfg WHERE campaign_id='kd999'),'popunder');
+
+SELECT opt.load_kd_campaign('kd985197','{"data":{"id":985197,"type":40}}');
+SELECT t.eq('смена формата Kadam учитывается', (SELECT traffic_type FROM opt.campaign_cfg WHERE campaign_id='kd985197'),'popunder');
+SELECT opt.load_kd_campaign('ts1723313','{"data":{"type":40}}');
+SELECT opt.load_kd_campaign('kd888','{"data":{"id":888,"type":70}}');
+SELECT t.eq('TrafficStars остался preroll', (SELECT traffic_type FROM opt.campaign_cfg WHERE campaign_id='ts1723313'),'preroll');
+SELECT t.eq('режим shadow сохранён', (SELECT mode FROM opt.campaign_cfg WHERE campaign_id='kd888'),'shadow');

@@ -1,0 +1,67 @@
+-- Kadam: четвёртая сеть (только чтение / shadow), префикс kd, расход по площадкам site_id, сводка с Binom (Kadam_9: token_1 = site_id, token_3 = campaign_id)
+\set cfg '{"campaign_ids":"77","re_campaign_ids":"500","ts_campaign_ids":"1723313","kd_campaign_ids":"123456, kd777","base_cpm":"1.5","mode":"shadow","target_cac":"10","max_cac":"20"}'
+
+-- ===== настройки
+SELECT t.eq('четыре сети одним вызовом', opt.sync_config(:'cfg'), 5);
+SELECT t.eq('префикс kd и net_id', (SELECT string_agg(campaign_id||'='||network||':'||net_id, ' ' ORDER BY campaign_id) FROM opt.campaign_cfg WHERE network='kadam'), 'kd123456=kadam:123456 kd777=kadam:777');
+SELECT t.eq('TrafficStars не задет', (SELECT string_agg(campaign_id||'='||net_id, ' ' ORDER BY campaign_id) FROM opt.campaign_cfg WHERE network='trafficstars'), 'ts1723313=1723313');
+SELECT t.eq('имя сети', opt.net_name('kadam'), 'Kadam');
+SELECT t.eq('coeff_scale = 1', (SELECT coeff_scale FROM opt.campaign_cfg WHERE campaign_id='kd123456'), 1::float8);
+DO $$ BEGIN PERFORM opt.sync_config('{"kd_campaign_ids":"bad!"}'); PERFORM t.eq('ошибка называет KADAM_CAMPAIGN_IDS', ''::text, 'x'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('ошибка называет KADAM_CAMPAIGN_IDS', SQLERRM ~ 'KADAM_CAMPAIGN_IDS', true); END $$;
+
+-- вызов без ключа kd_campaign_ids не выключает Kadam; пустой ключ выключает
+SELECT opt.sync_config('{"campaign_ids":"77","ts_campaign_ids":"1723313","mode":"shadow"}');
+SELECT t.eq('без ключа kd кампании Kadam остаются', (SELECT count(*) FROM opt.campaign_cfg WHERE network='kadam' AND managed), 2::bigint);
+SELECT opt.sync_config(:'cfg');
+SELECT t.eq('ставка Kadam из KADAM_BASE_CPM', (SELECT base_cpm FROM opt.campaign_cfg WHERE campaign_id='kd777'), 1.5::float8);
+SELECT opt.sync_config(:'cfg'::jsonb || '{"kd_base_cpm":"0.05","kd_max_cpm":"0.2"}'::jsonb);
+SELECT t.eq('KADAM_BASE_CPM и KADAM_MAX_CPM', (SELECT base_cpm::text||'/'||max_cpm::text FROM opt.campaign_cfg WHERE campaign_id='kd777'), '0.05/0.2');
+
+-- ===== чей лид / визит
+SELECT t.eq('kd в номере кампании', opt.campaign_of('kd123456', '212356'), 'kd123456');
+SELECT t.eq('сырой номер Kadam', opt.campaign_of('123456', '212356'), 'kd123456');
+SELECT t.eq('сырой номер TrafficStars по-прежнему ts', opt.campaign_of('1723313', '4844373'), 'ts1723313');
+SELECT opt.ingest('KD-L1', 'kd123456', '212356', now(), 'lead', 'kdc1', now());
+SELECT t.eq('лид привязан к kd123456 и site_id', (SELECT campaign_id||'/'||zone_id FROM opt.click WHERE subid='KD-L1'), 'kd123456/212356');
+SELECT opt.load_visits('kd123456', current_date-1, '{"rows":[{"z":"212356","k":"kd123456","clicks":42,"lp_clicks":10},{"z":"212357","k":"123456","clicks":8,"lp_clicks":2}],"total":2}', 'z', 'k');
+SELECT t.eq('визиты Binom привязаны к kd123456', (SELECT string_agg(zone_id||':'||visits, ' ' ORDER BY zone_id) FROM opt.zone_visit WHERE campaign_id='kd123456'), '212356:42 212357:8');
+
+-- ===== расход по площадкам
+SELECT t.eq('30 дней на первый сбор', (SELECT count(*) FROM opt.kd_days() WHERE campaign_id='kd123456'), 30::bigint);
+SELECT t.eq('числа из строк Kadam', opt.kd_num('$0.32')::text||' '||opt.kd_num('1 234')::text||' '||coalesce(opt.kd_num('∞')::text,'null'), '0.32 1234 null');
+SELECT opt.load_kd_campaign('kd123456', '{"success":true,"data":{"id":123456,"name":"MediaDim-2001-kdm-push-us-mob","type":30,"cpType":0,"status":10,"dayMoneyLimit":25,"bids":[{"bid":0.05,"leadCost":0,"countries":[1]}]}}', 'UTC');
+SELECT t.eq('карточка: модель CPC, ставка, лимит', (SELECT net_pay_model||'/'||net_cpm::text||'/'||day_limit::text FROM opt.campaign_cfg WHERE campaign_id='kd123456'), 'CPC/0.05/25');
+SELECT t.eq('загрузка stats/sites (CPC)', opt.load_kd_spend('kd123456', current_date-1, '{"success":true,"data":{"rows":[{"macrosId":"212356","views":"5000","clicks":"120","CPC":"0.05","CPM":"1.2","spending":"6.00","isInBlackList":false},{"macrosId":"212357","views":"800","clicks":"10","CPC":"0.04","spending":"0.40","isInBlackList":true},{"macrosId":"","views":"10","clicks":"1","spending":"0.05"}],"isHasNextPage":false}}'), 3);
+SELECT t.eq('расход площадок записан', (SELECT string_agg(zone_id||':'||round(spend,2)::text, ' ' ORDER BY zone_id) FROM opt.zone_spend WHERE campaign_id='kd123456' AND stat_date=current_date-1), ':0.05 212356:6.00 212357:0.40');
+SELECT t.eq('итог дня в campaign_spend', (SELECT round(spend::numeric, 2)::text FROM opt.campaign_spend WHERE campaign_id='kd123456' AND stat_date=current_date-1), '6.45');
+SELECT t.eq('чёрный список отмечен', (SELECT enabled FROM opt.zone_net WHERE campaign_id='kd123456' AND zone_id='212357'), false);
+SELECT t.eq('обычная площадка включена', (SELECT enabled FROM opt.zone_net WHERE campaign_id='kd123456' AND zone_id='212356'), true);
+
+-- без spending: CPC = clicks * CPC
+SELECT t.eq('CPC без spending', opt.load_kd_spend('kd777', current_date-1, '{"data":{"rows":[{"macrosId":"1","views":"1000","clicks":"20","CPC":"$0.05","CPM":"1"}]}}'), 1);
+SELECT t.eq('CPC = clicks * CPC', (SELECT round(spend::numeric, 2)::text FROM opt.zone_spend WHERE campaign_id='kd777' AND zone_id='1' AND stat_date=current_date-1), '1.00');
+
+-- без spending: CPM = views * CPM / 1000
+SELECT opt.load_kd_campaign('kd777', '{"data":{"id":777,"cpType":2,"status":0}}');
+SELECT t.eq('модель CPM, статус не активна', (SELECT net_pay_model FROM opt.campaign_cfg WHERE campaign_id='kd777'), 'CPM');
+SELECT opt.load_kd_spend('kd777', current_date-2, '{"data":{"rows":[{"macrosId":"2","views":"10000","clicks":"20","CPC":"0.5","CPM":"1.5"}]}}');
+SELECT t.eq('CPM = views * CPM / 1000', (SELECT round(spend::numeric, 2)::text FROM opt.zone_spend WHERE campaign_id='kd777' AND zone_id='2' AND stat_date=current_date-2), '15.00');
+
+-- повторная загрузка дня заменяет строки
+SELECT opt.load_kd_spend('kd123456', current_date-1, '{"data":{"rows":[{"macrosId":"212356","views":"10","clicks":"1","spending":"0.05"}]}}');
+SELECT t.eq('день перезаписан', (SELECT string_agg(zone_id||':'||round(spend,2)::text, ' ' ORDER BY zone_id) FROM opt.zone_spend WHERE campaign_id='kd123456' AND stat_date=current_date-1), '212356:0.05');
+SELECT t.eq('пустой ответ обнуляет день', opt.load_kd_spend('kd123456', current_date-1, '{"success":true,"data":{"rows":[],"totalRows":0,"isHasNextPage":false}}'), 0);
+SELECT t.eq('итог пустого дня 0', (SELECT round(spend::numeric,2)::text FROM opt.campaign_spend WHERE campaign_id='kd123456' AND stat_date=current_date-1), '0.00');
+
+-- обрезанный ответ не затирает день
+SELECT opt.load_kd_spend('kd777', current_date-1, '{"data":{"rows":[{"macrosId":"9","views":"1","spending":"9"}],"isHasNextPage":true}}');
+SELECT t.eq('обрезанный ответ не затёр день', (SELECT round(spend::numeric,2)::text FROM opt.zone_spend WHERE campaign_id='kd777' AND zone_id='1' AND stat_date=current_date-1), '1.00');
+DO $$ BEGIN PERFORM opt.load_kd_spend('kd777', current_date, '{"success":false,"msg":["bad"]}'); PERFORM t.eq('ошибка Kadam не пишется', ''::text, 'x'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('ошибка Kadam не пишется', SQLERRM ~ 'Kadam', true); END $$;
+
+SELECT opt.mark_spend_loaded('kd123456');
+SELECT t.eq('после загрузки 4 дня', (SELECT count(*) FROM opt.kd_days() WHERE campaign_id='kd123456'), 4::bigint);
+
+-- пустой kd_campaign_ids выключает Kadam
+SELECT opt.sync_config('{"ts_campaign_ids":"1723313","kd_campaign_ids":"","mode":"shadow"}');
+SELECT t.eq('пустой KADAM_CAMPAIGN_IDS выключает Kadam', (SELECT count(*) FROM opt.campaign_cfg WHERE network='kadam' AND managed), 0::bigint);
+SELECT t.eq('TrafficStars остался', (SELECT managed FROM opt.campaign_cfg WHERE campaign_id='ts1723313'), true);
