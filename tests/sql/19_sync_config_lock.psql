@@ -1,0 +1,23 @@
+-- 022: sync_config под общим замком с watchdog и run_all
+SELECT t.eq('sync_config: общий замок 7301,1 стоит до записей кампаний', (SELECT prosrc ~ 'pg_advisory_xact_lock\(7301, 1\)'
+  AND position('pg_advisory_xact_lock(7301, 1)' IN prosrc) < position('opt.sync_config_015(p)' IN prosrc)
+  FROM pg_proc WHERE oid='opt.sync_config(jsonb)'::regprocedure), true);
+
+-- замок держит другой сеанс (3 секунды): sync_config ждёт его, statement_timeout снимает ожидание
+\! psql -qAtX -d "$PGDATABASE" -c "SELECT pg_advisory_lock(7301, 1); SELECT pg_sleep(5);" >/dev/null 2>&1 &
+\! sleep 2
+SET statement_timeout = '900ms';
+DO $$
+BEGIN
+  PERFORM opt.sync_config('{"ts_campaign_ids":"1723313","kd_campaign_ids":"985197","mode":"shadow"}');
+  INSERT INTO t.res VALUES ('sync_config ждёт общий замок 7301,1', false, 'не ждал', 'query_canceled');
+EXCEPTION WHEN query_canceled THEN
+  INSERT INTO t.res VALUES ('sync_config ждёт общий замок 7301,1', true, 'query_canceled', 'query_canceled');
+END $$;
+RESET statement_timeout;
+
+-- замок снят: те же кампании записаны, ожидание ничего не испортило
+\! sleep 4
+SELECT t.eq('sync_config: после снятия замка кампании записаны', (SELECT opt.sync_config('{"ts_campaign_ids":"1723313","kd_campaign_ids":"985197","mode":"shadow"}')), 2);
+SELECT t.eq('sync_config: режим из параметра', (SELECT string_agg(campaign_id || ':' || mode, ' ' ORDER BY campaign_id) FROM opt.campaign_cfg WHERE network IN ('trafficstars','kadam')), 'kd985197:shadow ts1723313:shadow');
+SELECT t.eq('sync_config: замок сеанса не остался', (SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND pid=pg_backend_pid()), 0::bigint);
