@@ -15,7 +15,7 @@ const NEED = ['account.read', 'stats.read', 'campaigns.read', 'campaigns.toggle'
   if (E.KADAM_API_KEY && !KD.length) say('!', 'Kadam: ключ есть, а KADAM_CAMPAIGN_IDS пуст. Эта сеть не собирается');
   if (!(E.REMOBY_API_KEY || '').trim()) say('ок', 'Remoby: не настроен (REMOBY_API_KEY пуст), сеть выключена');
   else if (!RM.length) say('!', 'Remoby: ключ есть, а REMOBY_CAMPAIGN_IDS пуст. Эта сеть не собирается');
-  if (RM.length && (E.REMOBY_API_KEY || '').trim()) say('ок', `Remoby: ключ задан, кампаний ${RM.length} (${RM.join(', ')}), режим только чтение`);
+  if (RM.length && (E.REMOBY_API_KEY || '').trim()) say('ок', `Remoby: ключ задан, кампаний ${RM.length} (${RM.join(', ')}), запись только в режиме auto`);
   if (RM.length && !(E.REMOBY_API_KEY || '').trim()) say('!', 'Remoby: заданы REMOBY_CAMPAIGN_IDS, но REMOBY_API_KEY пуст. Сеть выключена, пока нет ключа');
   if (KD.length) {
     if (!E.KADAM_API_KEY) say('НЕТ', 'Kadam: заданы KADAM_CAMPAIGN_IDS, но KADAM_API_KEY пуст');

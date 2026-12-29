@@ -1,0 +1,59 @@
+-- Remoby: запись. Исключение traffic unit только в auto, журнал исключений, запрет повторного исключения, возврат невозможен.
+\set cfg '{"ts_campaign_ids":"1723313","rm_campaign_ids":"19248528","base_cpm":"1.5","mode":"shadow"}'
+SELECT opt.sync_config(:'cfg');
+SELECT opt.load_rm_campaign('rm19248528', '{"items":[{"id":19248528,"status":"active","managed_type":"self_service","pricing_model":"cpm","price":1.2}]}', 'UTC');
+SELECT opt.load_rm_spend('rm19248528', current_date-1, '{"rows":[{"placement_id":1,"traffic_unit_id":81000291,"impressions":100,"cost":1},{"placement_id":1,"traffic_unit_id":81000276,"impressions":100,"cost":1}],"truncated":false}');
+
+-- shadow: решения shadow, очередь записи пуста
+INSERT INTO opt.decision(campaign_id,unit_id,action,rule,status) VALUES ('rm19248528','81000291','kill','no_leads','shadow');
+SELECT t.eq('shadow: нечего отправлять', (SELECT count(*) FROM opt.rm_claim(40)), 0::bigint);
+SELECT t.eq('shadow: журнал пуст', (SELECT count(*) FROM opt.rm_exclusion), 0::bigint);
+SELECT t.eq('shadow: решение осталось shadow', (SELECT status FROM opt.decision WHERE campaign_id='rm19248528' AND unit_id='81000291' ORDER BY id DESC LIMIT 1), 'shadow');
+
+-- queued, но режим shadow: не отправляем, решение устаревает
+INSERT INTO opt.decision(campaign_id,unit_id,action,rule,status) VALUES ('rm19248528','81000276','kill','no_leads','queued');
+SELECT t.eq('режим shadow: очередь не выдаётся', (SELECT count(*) FROM opt.rm_claim(40)), 0::bigint);
+SELECT t.eq('режим shadow: queued устарело', (SELECT status FROM opt.decision WHERE campaign_id='rm19248528' AND unit_id='81000276'), 'expired');
+
+-- auto
+UPDATE opt.campaign_cfg SET mode='auto' WHERE campaign_id='rm19248528';
+INSERT INTO opt.decision(campaign_id,unit_id,action,rule,status) VALUES ('rm19248528','81000276','kill','no_leads','queued');
+SELECT t.eq('auto: вызов исключения', (SELECT string_agg(method||' '||path||' '||body::text||' | '||verify_path, ';') FROM opt.rm_claim(40)),
+  'PATCH /campaigns/19248528/traffic_units {"items": [{"excluded": true, "traffic_unit_id": 81000276}]} | /campaigns/19248528/traffic_units');
+SELECT t.eq('журнал: отправка начата', (SELECT status FROM opt.rm_exclusion WHERE campaign_id='rm19248528' AND traffic_unit_id='81000276'), 'sending');
+SELECT t.eq('решение в отправке', (SELECT status FROM opt.decision WHERE campaign_id='rm19248528' AND unit_id='81000276' AND status='sending'), 'sending');
+
+-- ошибка элемента: повтор
+SELECT t.eq('ошибка элемента', opt.rm_finish((SELECT id FROM opt.decision WHERE campaign_id='rm19248528' AND unit_id='81000276' AND status='sending'), 200,
+  '{"items":[{"traffic_unit_id":81000276,"ok":false,"error":{"code":"internal","detail":"temporary"}}]}', '{}'), 'retry: Remoby не исключил traffic unit: temporary');
+SELECT t.eq('после ошибки снова в очереди', (SELECT status FROM opt.decision WHERE campaign_id='rm19248528' AND unit_id='81000276' ORDER BY id DESC LIMIT 1), 'queued');
+
+UPDATE opt.decision SET claimed_at=now()-interval '6 minutes' WHERE campaign_id='rm19248528' AND status='queued';
+SELECT count(*) FROM opt.rm_claim(40);
+SELECT t.eq('успех исключения', opt.rm_finish((SELECT id FROM opt.decision WHERE campaign_id='rm19248528' AND unit_id='81000276' AND status='sending'), 200,
+  '{"items":[{"traffic_unit_id":81000276,"ok":true}]}', '{"items":[{"traffic_unit_id":81000276,"status":"excluded"}]}'), 'applied');
+SELECT t.eq('журнал: исключён', (SELECT status FROM opt.rm_exclusion WHERE campaign_id='rm19248528' AND traffic_unit_id='81000276'), 'excluded');
+SELECT t.eq('зона killed', (SELECT state FROM opt.zone_state WHERE campaign_id='rm19248528' AND zone_id='81000276'), 'killed');
+SELECT t.eq('сообщение о необратимости', (SELECT body ~ 'нельзя отменить через API' FROM opt.outbox WHERE dedupe_key='rmexcl:rm19248528:81000276'), true);
+
+-- повторное исключение не отправляется
+INSERT INTO opt.decision(campaign_id,unit_id,action,rule,status) VALUES ('rm19248528','81000276','kill','no_leads','queued');
+SELECT t.eq('повтор не выдаётся', (SELECT count(*) FROM opt.rm_claim(40)), 0::bigint);
+SELECT t.eq('повтор закрыт без отправки', (SELECT api_response->>'why' FROM opt.decision WHERE campaign_id='rm19248528' AND unit_id='81000276' ORDER BY id DESC LIMIT 1), 'traffic unit уже исключён, повторно не отправляли');
+SELECT t.eq('в журнале одна строка', (SELECT count(*) FROM opt.rm_exclusion WHERE campaign_id='rm19248528'), 1::bigint);
+
+-- возврат невозможен
+INSERT INTO opt.decision(campaign_id,unit_id,action,rule,status) VALUES ('rm19248528','81000276','restore','late_sale','queued');
+SELECT t.eq('возврат не выдаётся', (SELECT count(*) FROM opt.rm_claim(40)), 0::bigint);
+SELECT t.eq('возврат устарел', (SELECT status||':'||(api_response->>'why') FROM opt.decision WHERE campaign_id='rm19248528' AND action='restore'), 'expired:исключение в Remoby нельзя отменить через API');
+
+-- ставка кампании
+INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,old_weight,new_weight,status) VALUES ('rm19248528','campaign','bid','bid','cap',1.2,1.0,'queued');
+SELECT t.eq('ставка кампании', (SELECT method||' '||path||' '||body::text FROM opt.rm_claim(40)), 'PATCH /campaigns/19248528 {"price": 1}');
+SELECT t.eq('ставка подтверждена', opt.rm_finish((SELECT id FROM opt.decision WHERE campaign_id='rm19248528' AND action='bid' AND status='sending'), 200, '{}', '{"items":[{"id":19248528,"price":1.0,"status":"active"}]}'), 'applied');
+
+-- YouTarget/ReachEffect очередь Remoby не трогает
+INSERT INTO opt.decision(campaign_id,unit_id,action,rule,status) VALUES ('rm19248528','81000291','kill','no_leads','queued');
+SELECT t.eq('claim_calls youtarget не берёт Remoby', (SELECT count(*) FROM opt.claim_calls(40)), 0::bigint);
+SELECT t.eq('claim_calls reacheffect не берёт Remoby', (SELECT count(*) FROM opt.claim_calls(40, 'reacheffect')), 0::bigint);
+SELECT t.eq('решение Remoby ждёт свою очередь', (SELECT status FROM opt.decision WHERE campaign_id='rm19248528' AND unit_id='81000291' ORDER BY id DESC LIMIT 1), 'queued');

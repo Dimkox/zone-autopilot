@@ -1,7 +1,7 @@
 // Адаптер Remoby Public API (https://api.remoby.com/v1). Только чтение.
 // Документация: https://api.remoby.com/openapi.yaml
-// Зона = placement_id (token_11 = {{.PlacementID}} в источнике Binom Remoby_9).
-// Исключение и своя цена задаются на traffic_unit_id (token_1), не на placement_id.
+// Зона = traffic_unit_id (token_1 = {{.TrafficUnitID}} в источнике Binom Remoby_9).
+// Исключение и своя цена задаются на traffic_unit_id.
 'use strict';
 
 const DEFAULT_API_URL = 'https://api.remoby.com/v1';
@@ -29,17 +29,17 @@ function isProblem(body) {
   return Boolean(body && typeof body === 'object' && !Array.isArray(body) && body.title && body.status !== undefined && !Array.isArray(body.rows));
 }
 
-// Строки статистики -> зоны placement_id. placement_id 0 = пустой placement.
+// Строки статистики -> зоны traffic_unit_id. traffic_unit_id 0 = зона без ID.
 function parseStats(payload) {
   if (payload == null) return [];
   if (isProblem(payload)) throw new Error('Remoby: ' + problemText(payload.status, payload));
   const rows = Array.isArray(payload) ? payload : payload.rows;
   if (!Array.isArray(rows)) throw new Error('Remoby: unexpected stats payload');
   return rows.map(r => {
-    const p = r && r.placement_id !== undefined && r.placement_id !== null ? String(r.placement_id).trim() : '';
+    const t = r && r.traffic_unit_id !== undefined && r.traffic_unit_id !== null ? String(r.traffic_unit_id).trim() : '';
     return {
-      placement_id: p === '0' ? '' : p,
-      traffic_unit_id: r && r.traffic_unit_id !== undefined && r.traffic_unit_id !== null ? String(r.traffic_unit_id).trim() : '',
+      traffic_unit_id: t === '0' ? '' : t,
+      placement_id: r && r.placement_id !== undefined && r.placement_id !== null ? String(r.placement_id).trim() : '',
       impressions: Math.max(0, num(r && r.impressions) || 0),
       clicks: Math.max(0, num(r && r.clicks) || 0),
       spend: Math.max(0, num(r && r.cost) || 0),

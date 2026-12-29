@@ -83,10 +83,13 @@ make test-e2e    # полный цикл: нужны Node.js 24+ и n8n 2.50.18 
 
 ## Remoby
 
-Remoby подключается как сеть только для чтения (shadow). Пустой `REMOBY_API_KEY` значит, что сеть выключена.
+Remoby подключается как пятая сеть. Пустой `REMOBY_API_KEY` значит, что сеть выключена.
 
 - Кампании в базе: префикс `rm`, например `rm19248528`. В `BINOM_CAMPAIGN_MAP`: `binom_id:rm<ID>`.
-- Зона: `placement_id`. В источнике Binom Remoby_9 это `token_11` (`{{.PlacementID}}`). Кампания сети: `token_6` (`{{.CampaignID}}`). `token_1` хранит `{{.TrafficUnitID}}`.
-- Расход: `POST /v1/advertiser/stats`, группировка `placement_id` и `traffic_unit_id`, сутки UTC.
-- Исключение и своя цена в Remoby задаются на `traffic_unit_id` (`PATCH /v1/campaigns/{id}/traffic_units`), не на placement. Исключение через API отменить нельзя. Поэтому запись в Remoby здесь не сделана.
-- Сбор: воркфлоу «28 Сбор: Remoby», каждый час в :47.
+- Зона: `traffic_unit_id`. В источнике Binom Remoby_9 это `token_1` (`{{.TrafficUnitID}}`). Кампания сети: `token_6` (`{{.CampaignID}}`).
+- Расход: `POST /v1/advertiser/stats`, группировка `traffic_unit_id` и `placement_id`, сутки UTC.
+- Отключение зоны: `PATCH /v1/campaigns/{id}/traffic_units` с `excluded: true` для этого `traffic_unit_id`. Исключение нельзя отменить через API. Каждое выполненное исключение пишется в `opt.rm_exclusion` и в Telegram. Один traffic unit не исключается дважды.
+- Возврат зоны и перепроверка для Remoby не выполняются: решение закрывается, в Telegram уходит предупреждение.
+- Ставка кампании: `PATCH /v1/campaigns/{id}` с `price`. Остановка и запуск: `POST /v1/campaigns/stop` и `/start`. Ставку отдельного traffic unit автопилот не меняет: таких решений для сетей кроме YouTarget он не создаёт.
+- Запись только в режиме `auto`. В `shadow` решения пишутся в базу, в Remoby ничего не уходит.
+- Сбор: «28 Сбор: Remoby», каждый час в :47. Запись: «46 Применение: Remoby», каждые 10 минут.

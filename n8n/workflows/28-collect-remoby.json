@@ -183,7 +183,7 @@
     },
     {
       "id": "rm-sites",
-      "name": "Расход по placement",
+      "name": "Расход по traffic unit",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
@@ -191,7 +191,7 @@
         80
       ],
       "parameters": {
-        "jsCode": "// Только чтение. POST /v1/advertiser/stats: расход по placement_id (зона) и traffic_unit_id за один день, UTC.\n// GET /v1/campaigns/{id}/traffic_units: какие traffic unit исключены (только отметка).\n// Лимит 5 запросов в секунду: между запросами пауза 250 мс. 429: ждём Retry-After.\nconst base = ($env.REMOBY_API_URL || 'https://api.remoby.com/v1').replace(/\\/+$/, '');\nconst key = ($env.REMOBY_API_KEY || '').trim();\nconst headers = { Authorization: 'Bearer ' + key, Accept: 'application/json', 'Content-Type': 'application/json' };\nconst sleep = ms => new Promise(r => setTimeout(r, ms));\nasync function call(method, path, body) {\n  for (let attempt = 1; ; attempt++) {\n    await sleep(250);\n    const resp = await this.helpers.httpRequest({ method, url: base + path, headers, body, json: true, timeout: 30000, returnFullResponse: true, ignoreHttpStatusErrors: true });\n    if (resp.statusCode === 429 && attempt < 3) {\n      const ra = Number((resp.headers || {})['retry-after'] || 1);\n      await sleep(Math.min(ra > 0 ? ra : 1, 60) * 1000);\n      continue;\n    }\n    return { status: resp.statusCode, body: resp.body };\n  }\n}\nconst problem = b => b && typeof b === 'object' ? [b.title, b.detail].filter(Boolean).join(': ') : '';\nconst exclCache = new Map();\nconst out = [];\nfor (const it of $input.all()) {\n  const { campaign_id, net_id, day } = it.json;\n  const st = await call.call(this, 'POST', '/advertiser/stats', {\n    filters: { date_from: day, date_to: day, campaign_id: { values: [Number(net_id)] }, timezone_shift: 0 },\n    group_by: ['placement_id', 'traffic_unit_id'],\n    columns: ['impressions', 'clicks', 'cost'],\n  });\n  if (st.status !== 200 || !st.body || !Array.isArray(st.body.rows)) throw new Error('Remoby stats ' + net_id + ' ' + day + ': HTTP ' + st.status + ' ' + problem(st.body));\n  if (!exclCache.has(net_id)) {\n    const tu = await call.call(this, 'GET', '/campaigns/' + encodeURIComponent(net_id) + '/traffic_units');\n    // 409: кампания настроена через exchanges/bundles, списка traffic unit нет\n    const items = tu.status === 200 && tu.body && Array.isArray(tu.body.items) ? tu.body.items : [];\n    exclCache.set(net_id, items.filter(x => x && x.status === 'excluded').map(x => String(x.traffic_unit_id)));\n  }\n  out.push({ json: { campaign_id, day, body: { rows: st.body.rows, truncated: Boolean(st.body.truncated), excluded_traffic_units: exclCache.get(net_id) } } });\n}\nreturn out;"
+        "jsCode": "// Только чтение. POST /v1/advertiser/stats: расход по traffic_unit_id (зона) и placement_id за один день, UTC.\n// GET /v1/campaigns/{id}/traffic_units: какие traffic unit исключены (только отметка).\n// Лимит 5 запросов в секунду: между запросами пауза 250 мс. 429: ждём Retry-After.\nconst base = ($env.REMOBY_API_URL || 'https://api.remoby.com/v1').replace(/\\/+$/, '');\nconst key = ($env.REMOBY_API_KEY || '').trim();\nconst headers = { Authorization: 'Bearer ' + key, Accept: 'application/json', 'Content-Type': 'application/json' };\nconst sleep = ms => new Promise(r => setTimeout(r, ms));\nasync function call(method, path, body) {\n  for (let attempt = 1; ; attempt++) {\n    await sleep(250);\n    const resp = await this.helpers.httpRequest({ method, url: base + path, headers, body, json: true, timeout: 30000, returnFullResponse: true, ignoreHttpStatusErrors: true });\n    if (resp.statusCode === 429 && attempt < 3) {\n      const ra = Number((resp.headers || {})['retry-after'] || 1);\n      await sleep(Math.min(ra > 0 ? ra : 1, 60) * 1000);\n      continue;\n    }\n    return { status: resp.statusCode, body: resp.body };\n  }\n}\nconst problem = b => b && typeof b === 'object' ? [b.title, b.detail].filter(Boolean).join(': ') : '';\nconst exclCache = new Map();\nconst out = [];\nfor (const it of $input.all()) {\n  const { campaign_id, net_id, day } = it.json;\n  const st = await call.call(this, 'POST', '/advertiser/stats', {\n    filters: { date_from: day, date_to: day, campaign_id: { values: [Number(net_id)] }, timezone_shift: 0 },\n    group_by: ['placement_id', 'traffic_unit_id'],\n    columns: ['impressions', 'clicks', 'cost'],\n  });\n  if (st.status !== 200 || !st.body || !Array.isArray(st.body.rows)) throw new Error('Remoby stats ' + net_id + ' ' + day + ': HTTP ' + st.status + ' ' + problem(st.body));\n  if (!exclCache.has(net_id)) {\n    const tu = await call.call(this, 'GET', '/campaigns/' + encodeURIComponent(net_id) + '/traffic_units');\n    // 409: кампания настроена через exchanges/bundles, списка traffic unit нет\n    const items = tu.status === 200 && tu.body && Array.isArray(tu.body.items) ? tu.body.items : [];\n    exclCache.set(net_id, items.filter(x => x && x.status === 'excluded').map(x => String(x.traffic_unit_id)));\n  }\n  out.push({ json: { campaign_id, day, body: { rows: st.body.rows, truncated: Boolean(st.body.truncated), excluded_traffic_units: exclCache.get(net_id) } } });\n}\nreturn out;"
       }
     },
     {
@@ -307,7 +307,7 @@
       "parameters": {
         "width": 560,
         "height": 170,
-        "content": "## Сбор Remoby (только чтение)\nКлюч: REMOBY_API_KEY (Bearer). Пустой ключ = сбор выключен.\nПроверка ключа: GET /v1/advertiser/balance.\nРасход по зонам: POST /v1/advertiser/stats, group_by placement_id + traffic_unit_id, зона = placement_id.\nИсключённые traffic unit: GET /v1/campaigns/{id}/traffic_units (только отметка).\nКарточка: GET /v1/campaigns?id={id}.\nЗаписи в Remoby (исключения, цены, старт/стоп) здесь нет."
+        "content": "## Сбор Remoby (только чтение)\nКлюч: REMOBY_API_KEY (Bearer). Пустой ключ = сбор выключен.\nПроверка ключа: GET /v1/advertiser/balance.\nРасход по зонам: POST /v1/advertiser/stats, group_by traffic_unit_id + placement_id, зона = traffic_unit_id.\nИсключённые traffic unit: GET /v1/campaigns/{id}/traffic_units (только отметка).\nКарточка: GET /v1/campaigns?id={id}.\nЗапись в Remoby делает отдельный воркфлоу «46 Применение: Remoby», только в режиме auto."
       }
     }
   ],
@@ -350,7 +350,7 @@
       "main": [
         [
           {
-            "node": "Расход по placement",
+            "node": "Расход по traffic unit",
             "type": "main",
             "index": 0
           }
@@ -434,7 +434,7 @@
         ]
       ]
     },
-    "Расход по placement": {
+    "Расход по traffic unit": {
       "main": [
         [
           {

@@ -4,13 +4,13 @@ const assert = require('node:assert/strict');
 const rm = require('../../scripts/remoby');
 
 describe('Remoby stats parser', () => {
-  it('reads placement rows and treats placement 0 as empty zone', () => {
+  it('reads traffic unit rows and treats traffic unit 0 as empty zone', () => {
     const rows = rm.parseStats({ rows: [
       { placement_id: 5001, traffic_unit_id: 81000291, impressions: 5000, clicks: 120, cost: 6 },
-      { placement_id: 0, traffic_unit_id: 1, impressions: 10, clicks: 1, cost: 0.05 },
+      { placement_id: 0, traffic_unit_id: 0, impressions: 10, clicks: 1, cost: 0.05 },
     ], truncated: false });
-    assert.deepEqual(rows[0], { placement_id: '5001', traffic_unit_id: '81000291', impressions: 5000, clicks: 120, spend: 6 });
-    assert.equal(rows[1].placement_id, '');
+    assert.deepEqual(rows[0], { traffic_unit_id: '81000291', placement_id: '5001', impressions: 5000, clicks: 120, spend: 6 });
+    assert.equal(rows[1].traffic_unit_id, '');
   });
 
   it('rejects RFC 9457 problem responses', () => {
@@ -97,9 +97,9 @@ describe('Remoby workflow and Binom join', () => {
     }
     assert.equal(count, 7);
   });
-  it('Binom collector groups Remoby campaigns by token_11 and maps campaign by token_6', () => {
+  it('Binom collector groups Remoby campaigns by token_1 and maps campaign by token_6', () => {
     const b = fs.readFileSync(__dirname + '/../../n8n/workflows/10-collect-binom.json', 'utf8');
-    assert.ok(b.includes("REMOBY_BINOM_ZONE_TOKEN || 'token_11'"));
+    assert.ok(b.includes("REMOBY_BINOM_ZONE_TOKEN || 'token_1'"));
     assert.ok(b.includes("REMOBY_BINOM_CAMPAIGN_TOKEN || 'token_6'"));
     assert.ok(b.includes("KADAM_BINOM_ZONE_TOKEN || 'token_1'"));
   });

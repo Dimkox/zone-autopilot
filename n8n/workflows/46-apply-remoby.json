@@ -1,0 +1,257 @@
+{
+  "id": "zaApplyRm0000001",
+  "name": "46 Применение: Remoby",
+  "active": true,
+  "nodes": [
+    {
+      "id": "rma-sched",
+      "name": "Каждые 10 минут",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "7-59/10 * * * *"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "rma-manual",
+      "name": "Запустить сейчас",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        180
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "rma-claim",
+      "name": "Взять из очереди",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        460,
+        80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT decision_id, campaign_id, net_id, action, unit_id, method, path, body, verify_path FROM opt.rm_claim(40)",
+        "options": {}
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "rma-if",
+      "name": "Есть что применять",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        680,
+        80
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ !!$json.decision_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "rma-key",
+      "name": "Ключ задан",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        240,
+        80
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "version": 2,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c-key",
+              "leftValue": "={{ ($env.REMOBY_API_KEY || '').trim() }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "rma-write",
+      "name": "Записать в Remoby и проверить",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        900,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Запись в Remoby. Сюда попадают только решения, выданные opt.rm_claim: режим auto, сеть remoby.\n// Исключение traffic unit: PATCH /v1/campaigns/{id}/traffic_units {\"items\":[{\"traffic_unit_id\":N,\"excluded\":true}]}. Отменить через API нельзя.\n// Ставка кампании: PATCH /v1/campaigns/{id} {\"price\":X}. Стоп/старт: POST /v1/campaigns/stop|start.\n// После записи контрольное чтение. Лимит 5 запросов в секунду: пауза 250 мс, при 429 ждём Retry-After.\nconst base = ($env.REMOBY_API_URL || 'https://api.remoby.com/v1').replace(/\\/+$/, '');\nconst key = ($env.REMOBY_API_KEY || '').trim();\nconst headers = { Authorization: 'Bearer ' + key, Accept: 'application/json', 'Content-Type': 'application/json' };\nconst sleep = ms => new Promise(r => setTimeout(r, ms));\nasync function call(method, path, body) {\n  for (let attempt = 1; ; attempt++) {\n    await sleep(250);\n    let resp;\n    try {\n      resp = await this.helpers.httpRequest({ method, url: base + path, headers, body, json: true, timeout: 30000, returnFullResponse: true, ignoreHttpStatusErrors: true });\n    } catch (e) {\n      return { status: null, body: { detail: String(e.message || e).slice(0, 200) } };\n    }\n    if (resp.statusCode === 429 && attempt < 3) {\n      const ra = Number((resp.headers || {})['retry-after'] || 1);\n      await sleep(Math.min(ra > 0 ? ra : 1, 60) * 1000);\n      continue;\n    }\n    let b = resp.body;\n    if (typeof b === 'string') { try { b = JSON.parse(b); } catch { b = { detail: b.slice(0, 200) }; } }\n    return { status: resp.statusCode, body: b ?? {} };\n  }\n}\nconst out = [];\nfor (const it of $input.all()) {\n  const q = it.json;\n  if (!q.decision_id) continue;\n  const body = typeof q.body === 'string' ? JSON.parse(q.body) : q.body;\n  const w = await call.call(this, q.method, q.path, body);\n  let v = { status: null, body: {} };\n  if (w.status >= 200 && w.status < 300) v = await call.call(this, 'GET', q.verify_path);\n  out.push({ json: { decision_id: q.decision_id, code: w.status, reply: w.body, verify: v.status === 200 ? v.body : { verify_status: v.status } } });\n}\nreturn out;\n"
+      }
+    },
+    {
+      "id": "rma-finish",
+      "name": "Зафиксировать результат",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1120,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.rm_finish($1::bigint, $2::int, $3::jsonb, $4::jsonb) AS result",
+        "options": {
+          "queryReplacement": "={{ [$json.decision_id, $json.code, JSON.stringify($json.reply ?? {}), JSON.stringify($json.verify ?? {})] }}"
+        }
+      }
+    },
+    {
+      "id": "rma-note",
+      "name": "О воркфлоу",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        320
+      ],
+      "parameters": {
+        "width": 600,
+        "height": 240,
+        "content": "## Применение в Remoby\nТолько режим auto. В shadow решения имеют статус shadow, очередь их не выдаёт.\nЗона = traffic unit. Отключить = PATCH /v1/campaigns/{id}/traffic_units, excluded: true.\nИсключение нельзя отменить через API. Каждое выполненное исключение пишется в opt.rm_exclusion и в Telegram. Повторно traffic unit не исключается.\nВозврат и перепроверка не выполняются.\nКлюч: REMOBY_API_KEY. Нужен ключ с правом записи."
+      }
+    }
+  ],
+  "connections": {
+    "Каждые 10 минут": {
+      "main": [
+        [
+          {
+            "node": "Ключ задан",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Запустить сейчас": {
+      "main": [
+        [
+          {
+            "node": "Ключ задан",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ключ задан": {
+      "main": [
+        [
+          {
+            "node": "Взять из очереди",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Взять из очереди": {
+      "main": [
+        [
+          {
+            "node": "Есть что применять",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть что применять": {
+      "main": [
+        [
+          {
+            "node": "Записать в Remoby и проверить",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Записать в Remoby и проверить": {
+      "main": [
+        [
+          {
+            "node": "Зафиксировать результат",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Moscow",
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": false,
+    "executionTimeout": 1500,
+    "errorWorkflow": "zaErrors00000001"
+  }
+}
