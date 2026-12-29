@@ -129,7 +129,7 @@ describe('Kadam traffic type configuration', () => {
         }
       }
     }
-    assert.equal(count, 6);
+    assert.equal(count, 7);
     assert.ok(fs.readFileSync(root + 'docker-compose.yml', 'utf8').includes(String.fromCharCode(36) + '{CAMPAIGN_TRAFFIC_TYPE:-}'));
   });
 });

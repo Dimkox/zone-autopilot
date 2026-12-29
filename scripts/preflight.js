@@ -7,12 +7,16 @@ const msk = n => new Date(Date.now() + 3 * 36e5 - n * 864e5).toISOString().slice
 const ids = (s, cut) => (s || '').split(',').map(x => x.trim().replace(cut || '', '')).filter(Boolean);
 const NEED = ['account.read', 'stats.read', 'campaigns.read', 'campaigns.toggle', 'creatives.read', 'tracking.read', 'tracking.write'];
 (async () => {
-  const YT = ids(E.YOUTARGET_CAMPAIGN_IDS), RE = ids(E.REACHEFFECT_CAMPAIGN_IDS, /^re/), TS = ids(E.TRAFFICSTARS_CAMPAIGN_IDS, /^ts/), KD = ids(E.KADAM_CAMPAIGN_IDS, /^kd/);
-  if (!YT.length && !RE.length && !TS.length && !KD.length) say('НЕТ', 'нет ни одной кампании: заполните YOUTARGET_CAMPAIGN_IDS, REACHEFFECT_CAMPAIGN_IDS, TRAFFICSTARS_CAMPAIGN_IDS или KADAM_CAMPAIGN_IDS');
+  const YT = ids(E.YOUTARGET_CAMPAIGN_IDS), RE = ids(E.REACHEFFECT_CAMPAIGN_IDS, /^re/), TS = ids(E.TRAFFICSTARS_CAMPAIGN_IDS, /^ts/), KD = ids(E.KADAM_CAMPAIGN_IDS, /^kd/), RM = ids(E.REMOBY_CAMPAIGN_IDS, /^rm/);
+  if (!YT.length && !RE.length && !TS.length && !KD.length) say('НЕТ', 'нет ни одной кампании: заполните YOUTARGET_CAMPAIGN_IDS, REACHEFFECT_CAMPAIGN_IDS, TRAFFICSTARS_CAMPAIGN_IDS, KADAM_CAMPAIGN_IDS или REMOBY_CAMPAIGN_IDS');
   if (E.YOUTARGET_API_TOKEN && !YT.length) say('!', 'YouTarget: ключ есть, а YOUTARGET_CAMPAIGN_IDS пуст. Эта сеть не управляется');
   if (E.REACHEFFECT_API_KEY && !RE.length) say('!', 'ReachEffect: ключ есть, а REACHEFFECT_CAMPAIGN_IDS пуст. Эта сеть не управляется');
   if (E.TRAFFICSTARS_REFRESH_TOKEN && !TS.length) say('!', 'TrafficStars: токен есть, а TRAFFICSTARS_CAMPAIGN_IDS пуст. Эта сеть не собирается');
   if (E.KADAM_API_KEY && !KD.length) say('!', 'Kadam: ключ есть, а KADAM_CAMPAIGN_IDS пуст. Эта сеть не собирается');
+  if (!(E.REMOBY_API_KEY || '').trim()) say('ок', 'Remoby: не настроен (REMOBY_API_KEY пуст), сеть выключена');
+  else if (!RM.length) say('!', 'Remoby: ключ есть, а REMOBY_CAMPAIGN_IDS пуст. Эта сеть не собирается');
+  if (RM.length && (E.REMOBY_API_KEY || '').trim()) say('ок', `Remoby: ключ задан, кампаний ${RM.length} (${RM.join(', ')}), режим только чтение`);
+  if (RM.length && !(E.REMOBY_API_KEY || '').trim()) say('!', 'Remoby: заданы REMOBY_CAMPAIGN_IDS, но REMOBY_API_KEY пуст. Сеть выключена, пока нет ключа');
   if (KD.length) {
     if (!E.KADAM_API_KEY) say('НЕТ', 'Kadam: заданы KADAM_CAMPAIGN_IDS, но KADAM_API_KEY пуст');
     else say('ок', `Kadam: ключ задан, кампаний ${KD.length} (${KD.join(', ')}), режим только чтение`);
@@ -82,6 +86,25 @@ const NEED = ['account.read', 'stats.read', 'campaigns.read', 'campaigns.toggle'
       const map = String(E.BINOM_CAMPAIGN_MAP || '');
       const miss = KD.filter(id => !new RegExp('\\d+:kd' + id + '(,|$)').test(map.replace(/\s/g, '')));
       if (miss.length) say('!', `Kadam: добавьте в BINOM_CAMPAIGN_MAP пары binom_id:kd<ID> для кампаний ${miss.join(', ')}. Без них визиты Kadam группируются по общему BINOM_ZONE_TOKEN`);
+    }
+  });
+  if (RM.length && (E.REMOBY_API_KEY || '').trim()) await safe('Remoby', async () => {
+    const rb = (E.REMOBY_API_URL || 'https://api.remoby.com/v1').replace(/\/+$/, '');
+    const rh = { headers: { Authorization: `Bearer ${E.REMOBY_API_KEY.trim()}`, Accept: 'application/json' } };
+    const bal = await call(`${rb}/advertiser/balance`, rh);
+    if (bal.s === 401 || bal.s === 403) return say('НЕТ', `Remoby: ключ не принят (${bal.s}${bal.b?.detail ? ', ' + bal.b.detail : ''})`);
+    if (bal.s !== 200) return say('НЕТ', `Remoby: проверка ключа, ответ ${bal.s}`);
+    say('ок', `Remoby: ключ принят, баланс ${bal.b?.balance} ${bal.b?.currency || ''}`);
+    for (const id of RM) {
+      const c = await call(`${rb}/campaigns?id=${encodeURIComponent(id)}`, rh);
+      const d = c.s === 200 && Array.isArray(c.b?.items) ? c.b.items.find(x => String(x.id) === String(id)) : null;
+      if (!d) { say('НЕТ', `Remoby: кампания ${id}, ответ ${c.s}. Проверьте номер`); continue; }
+      say('ок', `Remoby: кампания ${id} «${d.name}», оплата ${d.pricing_model ?? '—'}, ставка ${d.price ?? '—'}, статус ${d.status}, дневной лимит ${d.limit_daily_budget ?? '—'}${d.managed_type === 'managed' ? ', ведёт менеджер Remoby' : ''}`);
+    }
+    if ((E.TRACKER || '').trim().toLowerCase() === 'binom') {
+      const map = String(E.BINOM_CAMPAIGN_MAP || '');
+      const miss = RM.filter(id => !new RegExp('\\d+:rm' + id + '(,|$)').test(map.replace(/\s/g, '')));
+      if (miss.length) say('!', `Remoby: добавьте в BINOM_CAMPAIGN_MAP пары binom_id:rm<ID> для кампаний ${miss.join(', ')}. Без них визиты Remoby группируются по общему BINOM_ZONE_TOKEN`);
     }
   });
   const tracker = (E.TRACKER || 'keitaro').trim().toLowerCase();

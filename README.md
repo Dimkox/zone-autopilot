@@ -80,3 +80,13 @@ make test-e2e    # полный цикл: нужны Node.js 24+ и n8n 2.50.18 
 ## Документы
 
 [Спецификация](specs/001-zone-autopilot/spec.md) · [Конституция](.specify/memory/constitution.md) · [Конфликты и решения](docs/CONFLICTS.md) · [Методологии](docs/METHODS.md)
+
+## Remoby
+
+Remoby подключается как сеть только для чтения (shadow). Пустой `REMOBY_API_KEY` значит, что сеть выключена.
+
+- Кампании в базе: префикс `rm`, например `rm19248528`. В `BINOM_CAMPAIGN_MAP`: `binom_id:rm<ID>`.
+- Зона: `placement_id`. В источнике Binom Remoby_9 это `token_11` (`{{.PlacementID}}`). Кампания сети: `token_6` (`{{.CampaignID}}`). `token_1` хранит `{{.TrafficUnitID}}`.
+- Расход: `POST /v1/advertiser/stats`, группировка `placement_id` и `traffic_unit_id`, сутки UTC.
+- Исключение и своя цена в Remoby задаются на `traffic_unit_id` (`PATCH /v1/campaigns/{id}/traffic_units`), не на placement. Исключение через API отменить нельзя. Поэтому запись в Remoby здесь не сделана.
+- Сбор: воркфлоу «28 Сбор: Remoby», каждый час в :47.
