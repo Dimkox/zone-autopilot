@@ -231,9 +231,9 @@
       },
       "parameters": {
         "operation": "executeQuery",
-        "query": "SELECT opt.save_net_token('trafficstars', $1, $2, $3::int, $4) AS access_token",
+        "query": "SELECT opt.save_net_token('trafficstars', $1, $2, $3::int, $4, $5) AS access_token",
         "options": {
-          "queryReplacement": "={{ [$json.access_token || '', $json.refresh_token || '', Number($json.expires_in || 86400), $env.TRAFFICSTARS_REFRESH_TOKEN || ''] }}"
+          "queryReplacement": "={{ [$json.access_token || '', $json.refresh_token || '', Number($json.expires_in || 86400), $env.TRAFFICSTARS_REFRESH_TOKEN || '', $('Проверить токен').item.json.refresh_token || ''] }}"
         }
       }
     },

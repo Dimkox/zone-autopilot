@@ -233,9 +233,9 @@
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "parameters": {
-        "content": "## Применение\nОчередь → запись в YouTarget → контрольное чтение → фиксация. Без подтверждения чтением решение применённым не считается. Лимиты, пробные записи и предохранитель живут в `opt.claim_calls()` и `opt.finish_decision()`.\nПеред отправкой ставки кампании она и дневной лимит читаются из кабинета заново: их мог сменить человек.",
+        "content": "## Применение\nОчередь → запись в YouTarget → контрольное чтение → фиксация. Без подтверждения чтением решение применённым не считается. Лимиты, пробные записи и предохранитель живут в `opt.claim_calls()` и `opt.finish_decision()`.\nПеред отправкой ставки кампании она и дневной лимит читаются из кабинета заново: их мог сменить человек.\nКоэффициент зоны перед отправкой читается так же (`opt.load_zone_coeff`): если человек успел его поменять, `opt.claim_calls()` закрывает решение.",
         "width": 520,
-        "height": 200
+        "height": 260
       },
       "id": "zaApply0-note",
       "position": [
@@ -433,6 +433,144 @@
         1200,
         560
       ]
+    },
+    {
+      "name": "Коэффициенты, ждущие отправки",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT DISTINCT d.campaign_id, d.unit_id FROM opt.decision d JOIN opt.campaign_cfg c USING (campaign_id) WHERE c.network='youtarget' AND d.action='weight' AND d.status='queued' ORDER BY 1,2",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "zaApply0-coefs",
+      "position": [
+        0,
+        980
+      ],
+      "alwaysOutputData": true
+    },
+    {
+      "name": "Есть коэффициент в очереди",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ !!$json.unit_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "zaApply0-coefif",
+      "position": [
+        240,
+        880
+      ]
+    },
+    {
+      "name": "Коэффициент в кабинете",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.YOUTARGET_API_URL }}/selective_coeffs?campaign_id={{ $json.campaign_id }}&date_from={{ $now.minus({days: 29}).toFormat('yyyy-MM-dd') }}&date_to={{ $now.toFormat('yyyy-MM-dd') }}&currency_num=840&per_page=100&search_term={{ $json.unit_id.replace(':', '%3A') }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 60000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 500
+            }
+          },
+          "response": {
+            "response": {
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "zaYoutarget00001",
+          "name": "YouTarget API"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueRegularOutput",
+      "id": "zaApply0-coefget",
+      "position": [
+        480,
+        880
+      ]
+    },
+    {
+      "name": "Обновить коэффициент",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.load_zone_coeff($1, $2::jsonb)",
+        "options": {
+          "queryReplacement": "={{ [$('Есть коэффициент в очереди').item.json.campaign_id, JSON.stringify($json)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 3000,
+      "id": "zaApply0-coefload",
+      "position": [
+        720,
+        880
+      ]
+    },
+    {
+      "name": "Коэффициенты проверены",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        880
+      ],
+      "id": "zaApply0-coefdone",
+      "parameters": {
+        "jsCode": "// Один элемент дальше: узел Postgres выполняет запрос на каждый входной элемент\nreturn [{ json: {} }];"
+      }
     }
   ],
   "connections": {
@@ -440,7 +578,7 @@
       "main": [
         [
           {
-            "node": "Ставки, ждущие отправки",
+            "node": "Коэффициенты, ждущие отправки",
             "type": "main",
             "index": 0
           }
@@ -506,7 +644,7 @@
       "main": [
         [
           {
-            "node": "Ставки, ждущие отправки",
+            "node": "Коэффициенты, ждущие отправки",
             "type": "main",
             "index": 0
           }
@@ -580,6 +718,68 @@
         [
           {
             "node": "Взять из очереди",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Коэффициенты, ждущие отправки": {
+      "main": [
+        [
+          {
+            "node": "Есть коэффициент в очереди",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть коэффициент в очереди": {
+      "main": [
+        [
+          {
+            "node": "Коэффициент в кабинете",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Коэффициенты проверены",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Коэффициент в кабинете": {
+      "main": [
+        [
+          {
+            "node": "Обновить коэффициент",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Обновить коэффициент": {
+      "main": [
+        [
+          {
+            "node": "Коэффициенты проверены",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Коэффициенты проверены": {
+      "main": [
+        [
+          {
+            "node": "Ставки, ждущие отправки",
             "type": "main",
             "index": 0
           }

@@ -152,10 +152,10 @@ test('TrafficStars: карточка с токеном из узла «Акту�
 });
 
 // ===== «Загрузка завершена»: выражение параметров =====
-const expression = (file, id) => {
+const expression = (file, id, env = {}) => {
   const expr = node(workflow(file), id).parameters.options.queryReplacement;
   assert.match(expr, /^=\{\{ (.*) \}\}$/);
-  return new Function('$json', '$', `return ${expr.slice(4, -3)};`);
+  return new Function('$json', '$', '$env', `return ${expr.slice(4, -3)};`);
 };
 
 test('Kadam, Remoby, TrafficStars: расход отмечается загруженным и при непрочитанной карточке', () => {
@@ -171,6 +171,65 @@ test('Kadam, Remoby, TrafficStars: расход отмечается загру�
     assert.match(q, /CASE WHEN \$2::boolean THEN NULL ELSE opt\.notify\('warn'/);
     assert.ok(q.trim().endsWith('opt.mark_spend_loaded($1)'), 'отметка расхода вне условия');
   }
+});
+
+// ===== 40: перед записью коэффициент зоны читается из кабинета заново =====
+const next = (wf, from, branch = 0) => ((wf.connections[from] || {}).main[branch] || []).map(c => c.node);
+const truthy = (file, id) => {
+  const expr = node(workflow(file), id).parameters.conditions.conditions[0].leftValue;
+  assert.match(expr, /^=\{\{ (.*) \}\}$/);
+  return new Function('$json', `return Boolean(${expr.slice(4, -3)});`);
+};
+
+test('40: расписание идёт сначала через перечитывание коэффициентов, в очередь — только после него', () => {
+  const wf = workflow('40-apply.json');
+  for (const trig of ['Каждые 10 минут', 'Запустить сейчас']) assert.deepEqual(next(wf, trig), ['Коэффициенты, ждущие отправки'], trig);
+  assert.deepEqual(next(wf, 'Коэффициенты, ждущие отправки'), ['Есть коэффициент в очереди']);
+  assert.deepEqual(next(wf, 'Есть коэффициент в очереди', 0), ['Коэффициент в кабинете']);
+  assert.deepEqual(next(wf, 'Есть коэффициент в очереди', 1), ['Коэффициенты проверены']);
+  assert.deepEqual(next(wf, 'Коэффициент в кабинете'), ['Обновить коэффициент']);
+  assert.deepEqual(next(wf, 'Обновить коэффициент'), ['Коэффициенты проверены']);
+  assert.deepEqual(next(wf, 'Коэффициенты проверены'), ['Ставки, ждущие отправки']);
+  const toQueue = Object.entries(wf.connections).filter(([, v]) => JSON.stringify(v.main).includes('"Взять из очереди"')).map(([from]) => from).sort();
+  assert.deepEqual(toQueue, ['Есть ставка в очереди', 'Обновить лимит']);
+  // пустой ответ узла Postgres (alwaysOutputData) — это «нет решений», а не ошибка
+  assert.equal(truthy('40-apply.json', 'zaApply0-coefif')({}), false);
+  assert.equal(truthy('40-apply.json', 'zaApply0-coefif')({ campaign_id: '9801', unit_id: '1:a' }), true);
+});
+
+test('40: читаются решения YouTarget о коэффициенте зоны и загружаются через opt.load_zone_coeff', () => {
+  const wf = workflow('40-apply.json');
+  const q = node(wf, 'zaApply0-coefs').parameters.query;
+  assert.match(q, /c\.network='youtarget'/);
+  assert.match(q, /d\.action='weight'/);
+  assert.match(q, /d\.status='queued'/);
+  const get = node(wf, 'zaApply0-coefget').parameters;
+  assert.equal(get.method, 'GET');
+  assert.match(get.url, /\$env\.YOUTARGET_API_URL \}\}\/selective_coeffs\?campaign_id=\{\{ \$json\.campaign_id \}\}/);
+  assert.match(get.url, /search_term=\{\{ \$json\.unit_id\.replace\(':', '%3A'\) \}\}$/);
+  assert.equal(get.authentication, node(wf, 'zaApply0-bidget').parameters.authentication);
+  assert.equal(get.genericAuthType, node(wf, 'zaApply0-bidget').parameters.genericAuthType);
+  assert.equal(get.options.response.response.neverError, true);
+  assert.equal(node(wf, 'zaApply0-coefget').onError, 'continueRegularOutput');
+  assert.equal(node(wf, 'zaApply0-coefload').parameters.query, 'SELECT opt.load_zone_coeff($1, $2::jsonb)');
+});
+
+test('40: после перечитывания дальше идёт один элемент, сколько бы зон ни проверили', async () => {
+  const r = await run(node(workflow('40-apply.json'), 'zaApply0-coefdone').parameters.jsCode, { items: [{ json: { load_zone_coeff: 1 } }, { json: { load_zone_coeff: 1 } }, { json: {} }] });
+  assert.deepEqual(r.out, [{ json: {} }]);
+});
+
+test('40, TrafficStars: выражения параметров собирают аргументы запросов', () => {
+  assert.deepEqual(expression('40-apply.json', 'zaApply0-coefload')({ items: [{ zone_id: '1:a', enabled: true, coeff: 80 }] }, () => ({ item: { json: { campaign_id: '9801' } } })),
+    ['9801', '{"items":[{"zone_id":"1:a","enabled":true,"coeff":80}]}']);
+  // пятый аргумент — refresh token, которым пользовались: по нему функция понимает, что её обогнали
+  const used = () => ({ item: { json: { refresh_token: 'r1' } } });
+  const save = (json, env = { TRAFFICSTARS_REFRESH_TOKEN: 'seed' }) => expression('26-collect-trafficstars.json', 'ts-save-tok')(json, used, env);
+  assert.deepEqual(save({ access_token: 'a2', refresh_token: 'r2', expires_in: '3600' }), ['a2', 'r2', 3600, 'seed', 'r1']);
+  assert.deepEqual(save({ access_token: 'a2', expires_in: null }), ['a2', '', 86400, 'seed', 'r1']);
+  assert.deepEqual(save({ access_token: 'a2' }, {}), ['a2', '', 86400, '', 'r1']);
+  assert.match(node(workflow('26-collect-trafficstars.json'), 'ts-save-tok').parameters.query, /opt\.save_net_token\('trafficstars', \$1, \$2, \$3::int, \$4, \$5\) AS access_token/);
+  assert.match(node(workflow('26-collect-trafficstars.json'), 'ts-token-ready').parameters.jsCode, /\$input\.first\(\)\?\.json\?\.access_token/);
 });
 
 // ===== Настройки исполнений =====
