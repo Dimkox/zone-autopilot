@@ -1,0 +1,317 @@
+{
+  "id": "zaCplAlert000001",
+  "name": "29 Алерт: цена лида",
+  "active": true,
+  "nodes": [
+    {
+      "id": "cpl-sched",
+      "name": "Каждый час :35",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "triggerAtMinute": 35
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cpl-manual",
+      "name": "Запустить сейчас",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        200
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "cpl-get-tok",
+      "name": "Проверить токен",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        240,
+        80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT access_token, refresh_token, needs_refresh FROM opt.get_net_token('trafficstars', $1)",
+        "options": {
+          "queryReplacement": "={{ [$env.TRAFFICSTARS_REFRESH_TOKEN || ''] }}"
+        }
+      }
+    },
+    {
+      "id": "cpl-if-refresh",
+      "name": "Нужен рефреш",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        460,
+        80
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "version": 2,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c-ref",
+              "leftValue": "={{ Boolean($json.needs_refresh) }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "true"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "cpl-auth-http",
+      "name": "Обновить токен",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        680,
+        -40
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ ($env.TRAFFICSTARS_API_URL || 'https://api.trafficstars.com').replace(/\\/+$/, '') }}/v1/auth/token",
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "grant_type",
+              "value": "refresh_token"
+            },
+            {
+              "name": "refresh_token",
+              "value": "={{ $json.refresh_token }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 20000
+        }
+      }
+    },
+    {
+      "id": "cpl-save-tok",
+      "name": "Сохранить токен",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        900,
+        -40
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.save_net_token('trafficstars', $1, $2, $3::int, $4, $5) AS access_token",
+        "options": {
+          "queryReplacement": "={{ [$json.access_token || '', $json.refresh_token || '', Number($json.expires_in || 86400), $env.TRAFFICSTARS_REFRESH_TOKEN || '', $('Проверить токен').item.json.refresh_token || ''] }}"
+        }
+      }
+    },
+    {
+      "id": "cpl-token-ready",
+      "name": "Актуальный токен",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        80
+      ],
+      "parameters": {
+        "jsCode": "const t = $input.first()?.json?.access_token;\nif (!t) throw new Error('TrafficStars: отсутствует access_token');\nreturn [{ json: { access_token: t } }];"
+      }
+    },
+    {
+      "id": "cpl-read",
+      "name": "Расход по часам и конверсии",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1340,
+        80
+      ],
+      "parameters": {
+        "jsCode": "// Только чтение. Почасовой расход TrafficStars (/v2/campaigns/statistics, group_by=hour, часы в UTC)\n// и конверсии Binom (/public/api/v1/conversions). Сутки TrafficStars идут по UTC, сутки отчёта — по МСК,\n// поэтому расход за сегодня по МСК собирается из часов в SQL (opt.cpl_alert_check).\nconst token = $input.first().json.access_token;\nconst tsBase = ($env.TRAFFICSTARS_API_URL || 'https://api.trafficstars.com').replace(/\\/+$/, '');\nconst bnBase = ($env.BINOM_URL || '').replace(/\\/+$/, '');\nconst sleep = ms => new Promise(r => setTimeout(r, ms));\nconst ids = String($env.TRAFFICSTARS_CAMPAIGN_IDS || '').split(',').map(s => s.trim()).filter(Boolean);\nconst fmt = d => d.toISOString().slice(0, 10);\nconst now = new Date();\nconst from = fmt(new Date(now.getTime() - 2 * 86400000));\nconst to = fmt(new Date(now.getTime() + 86400000));\nconst hours = [];\nfor (const id of ids) {\n  await sleep(300);\n  try {\n    const body = await this.helpers.httpRequest({ method: 'POST', url: tsBase + '/v2/campaigns/statistics', json: true, timeout: 30000,\n      headers: { Authorization: 'Bearer ' + token, Accept: 'application/json', 'Content-Type': 'application/json' },\n      body: { date_from: from, date_to: to, campaigns: [Number(id)], group_by: 'hour' } });\n    hours.push({ campaign_id: 'ts' + id, ok: true, body });\n  } catch (e) {\n    hours.push({ campaign_id: 'ts' + id, ok: false, error: String(e && e.message || e).slice(0, 200) });\n  }\n}\nlet conv = null, convOk = false, convErr = null;\ntry {\n  const rows = [];\n  let cursor = null;\n  for (let page = 0; page < 40; page++) {\n    const qs = { datePreset: 'custom_time', timezone: 'Europe/Moscow', limit: '500',\n      dateFrom: fmt(new Date(now.getTime() - 2 * 86400000)) + ' 00:00:00', dateTo: fmt(new Date(now.getTime() + 86400000)) + ' 23:59:59' };\n    if (cursor) { qs.from = cursor; qs.direction = 'next'; }\n    const opts = { method: 'GET', url: bnBase + '/public/api/v1/conversions', qs, json: true, timeout: 60000,\n      headers: { 'api-key': $env.BINOM_API_KEY || '', Accept: 'application/json' } };\n    const b = await this.helpers.httpRequest(opts);\n    if (!b || !Array.isArray(b.rows)) throw new Error('Binom: ответ /conversions без rows');\n    rows.push(...b.rows);\n    if (!b.pageInfo || !b.pageInfo.hasNextPage || !b.pageInfo.to) break;\n    cursor = b.pageInfo.to;\n  }\n  conv = { rows };\n  convOk = true;\n} catch (e) {\n  convErr = String(e && e.message || e).slice(0, 200);\n  // прямой доступ к Binom с сервера работает; при ошибке алерт не шлём\n}\nreturn [{ json: { hours, conv, conv_ok: convOk, conv_error: convErr, target_lead: Number($env.TARGET_LEAD || 1.5), map: $env.BINOM_CAMPAIGN_MAP || '' } }];\n"
+      }
+    },
+    {
+      "id": "cpl-save",
+      "name": "Записать и проверить CPL",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1560,
+        80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT (SELECT count(*) FROM jsonb_array_elements($1::jsonb) h WHERE (h->>'ok')::boolean AND opt.load_ts_hours(h->>'campaign_id', h->'body') >= 0) AS hours_loaded,\n       CASE WHEN $2::boolean THEN opt.load_binom_conversions($3::jsonb, $4) END AS conversions_loaded,\n       opt.cpl_alert_check(nullif($5, '')::float8, $2::boolean) AS alerts,\n       $6 AS conv_error",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.hours), $json.conv_ok, JSON.stringify($json.conv || {rows: []}), $json.map, String($json.target_lead ?? ''), $json.conv_error || ''] }}"
+        }
+      }
+    },
+    {
+      "id": "cpl-note",
+      "name": "О воркфлоу",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        1340,
+        -260
+      ],
+      "parameters": {
+        "width": 560,
+        "height": 220,
+        "content": "## Алерт: цена лида за сегодня (только чтение)\nРаз в час в :35. Почасовой расход TrafficStars (часы UTC) и конверсии Binom (/public/api/v1/conversions).\nopt.cpl_alert_check: если за сегодня по МСК у кампании CPL выше цели лида (US $2, Европа $1.5, ЛатАм $1, иначе TARGET_LEAD) и лидов не меньше 2, или лидов 0 и расход больше двух целей, пишет алерт в outbox.\nОдин раз на кампанию в сутки, повтор только если CPL вырос на 50%. Токен TrafficStars берётся так же, как в сборе 26."
+      }
+    }
+  ],
+  "connections": {
+    "Каждый час :35": {
+      "main": [
+        [
+          {
+            "node": "Проверить токен",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Запустить сейчас": {
+      "main": [
+        [
+          {
+            "node": "Проверить токен",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Проверить токен": {
+      "main": [
+        [
+          {
+            "node": "Нужен рефреш",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Нужен рефреш": {
+      "main": [
+        [
+          {
+            "node": "Обновить токен",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Актуальный токен",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Обновить токен": {
+      "main": [
+        [
+          {
+            "node": "Сохранить токен",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Сохранить токен": {
+      "main": [
+        [
+          {
+            "node": "Актуальный токен",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Актуальный токен": {
+      "main": [
+        [
+          {
+            "node": "Расход по часам и конверсии",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Расход по часам и конверсии": {
+      "main": [
+        [
+          {
+            "node": "Записать и проверить CPL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Moscow",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "none",
+    "saveManualExecutions": false,
+    "executionTimeout": 1500,
+    "errorWorkflow": "zaErrors00000001"
+  }
+}

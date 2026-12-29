@@ -1,0 +1,52 @@
+-- 024: алерт по цене лида за сегодня
+SELECT opt.sync_config('{"ts_campaign_ids":"1723313,1723362,1723363,1723364,1723365","mode":"shadow","target_lead":"1.5","target_cac":"10","max_cac":"20"}');
+UPDATE opt.campaign_cfg SET net_countries='US', net_name='-1855-trs-preroll-us-mob-ios' WHERE campaign_id='ts1723313';
+UPDATE opt.campaign_cfg SET net_countries='CA', net_name='-1929-trs-preroll-ca-mob-ios' WHERE campaign_id='ts1723362';
+UPDATE opt.campaign_cfg SET net_countries='GB', net_name='-1930-trs-preroll-uk-mob-ios' WHERE campaign_id='ts1723363';
+UPDATE opt.campaign_cfg SET net_countries='AU', net_name='-1931-trs-preroll-au-mob-ios' WHERE campaign_id='ts1723364';
+UPDATE opt.campaign_cfg SET net_countries='NZ', net_name='-1932-trs-preroll-nz-mob-ios' WHERE campaign_id='ts1723365';
+
+SELECT t.eq('цель US', opt.lead_target('ts1723313', 1.5), 2::float8);
+SELECT t.eq('цель UK (Европа)', opt.lead_target('ts1723363', 1.5), 1.5::float8);
+SELECT t.eq('цель CA — TARGET_LEAD', opt.lead_target('ts1723362', 1.5), 1.5::float8);
+
+-- часы UTC: 21:00 UTC 29.12 = 00:00 МСК 30.12. Кладём час до полуночи МСК и часы после.
+-- Тест не зависит от текущей даты: строим часы относительно сегодняшней полуночи МСК.
+INSERT INTO opt.ts_hour_spend(campaign_id, hour_utc, spend) VALUES
+  ('ts1723313', ((now() AT TIME ZONE 'Europe/Moscow')::date::timestamp AT TIME ZONE 'Europe/Moscow') - interval '1 hour', 5),
+  ('ts1723313', ((now() AT TIME ZONE 'Europe/Moscow')::date::timestamp AT TIME ZONE 'Europe/Moscow') + interval '1 hour', 25),
+  ('ts1723363', ((now() AT TIME ZONE 'Europe/Moscow')::date::timestamp AT TIME ZONE 'Europe/Moscow') + interval '1 hour', 23),
+  ('ts1723364', ((now() AT TIME ZONE 'Europe/Moscow')::date::timestamp AT TIME ZONE 'Europe/Moscow') + interval '1 hour', 16),
+  ('ts1723365', ((now() AT TIME ZONE 'Europe/Moscow')::date::timestamp AT TIME ZONE 'Europe/Moscow') + interval '1 hour', 2.2),
+  ('ts1723362', ((now() AT TIME ZONE 'Europe/Moscow')::date::timestamp AT TIME ZONE 'Europe/Moscow') + interval '1 hour', 4);
+
+SELECT t.eq('почасовой ответ записан', opt.load_ts_hours('ts1723362', '{"data":[{"name":"2026-12-29T21:00:00Z","costs":1.5,"impressions":10,"clicks":1}]}'), 1);
+
+-- конверсии: 3 регистрации US, 2 UK, продажа CA считается лидом
+SELECT opt.load_binom_conversions(('{"rows":[
+ {"id":"a1","campaign":"-1855-trs-preroll-us-mob-ios (id:1855)","status":"reg","conversed_at":"' || to_char((now() AT TIME ZONE 'Europe/Moscow')::date + time '00:52', 'YYYY-MM-DD HH24:MI:SS') || '","payout":0},
+ {"id":"a2","campaign":"-1855-trs-preroll-us-mob-ios (id:1855)","status":"reg","conversed_at":"' || to_char((now() AT TIME ZONE 'Europe/Moscow')::date + time '00:56', 'YYYY-MM-DD HH24:MI:SS') || '","payout":0},
+ {"id":"a3","campaign":"-1855-trs-preroll-us-mob-ios (id:1855)","status":"reg","conversed_at":"' || to_char((now() AT TIME ZONE 'Europe/Moscow')::date + time '01:06', 'YYYY-MM-DD HH24:MI:SS') || '","payout":0},
+ {"id":"u1","campaign":"-1930-trs-preroll-uk-mob-ios (id:1930)","status":"reg","conversed_at":"' || to_char((now() AT TIME ZONE 'Europe/Moscow')::date + time '00:31', 'YYYY-MM-DD HH24:MI:SS') || '","payout":0},
+ {"id":"u2","campaign":"-1930-trs-preroll-uk-mob-ios (id:1930)","status":"reg","conversed_at":"' || to_char((now() AT TIME ZONE 'Europe/Moscow')::date + time '01:07', 'YYYY-MM-DD HH24:MI:SS') || '","payout":0},
+ {"id":"c1","campaign":"-1929-trs-preroll-ca-mob-ios (id:1929)","status":"sale","conversed_at":"' || to_char((now() AT TIME ZONE 'Europe/Moscow')::date + time '01:27', 'YYYY-MM-DD HH24:MI:SS') || '","payout":14.5},
+ {"id":"c2","campaign":"-1929-trs-preroll-ca-mob-ios (id:1929)","status":"reg","conversed_at":"' || to_char((now() AT TIME ZONE 'Europe/Moscow')::date + time '01:21', 'YYYY-MM-DD HH24:MI:SS') || '","payout":0}
+]}')::jsonb, '1855:ts1723313,1929:ts1723362,1930:ts1723363,1931:ts1723364,1932:ts1723365') >= 0;
+
+SELECT t.eq('конверсии разложены по кампаниям', (SELECT count(*) FROM opt.binom_conv WHERE campaign_id='ts1723313'), 3::bigint);
+SELECT t.eq('продажа помечена как sale', (SELECT kind FROM opt.binom_conv WHERE conv_id='c1'), 'sale');
+
+SELECT t.eq('без чтения Binom алертов нет', opt.cpl_alert_check(1.5, false), 0);
+SELECT t.eq('первая проверка шлёт алерты', opt.cpl_alert_check(1.5, true), 4);
+SELECT t.eq('US: CPL выше цели', (SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'cpl:ts1723313:%'), 1::bigint);
+SELECT t.eq('UK: CPL выше цели', (SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'cpl:ts1723363:%'), 1::bigint);
+SELECT t.eq('AU: расход больше двух целей без лидов', (SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'cpl:ts1723364:%'), 1::bigint);
+SELECT t.eq('NZ: расход мал, алерта нет', (SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'cpl:ts1723365:%'), 0::bigint);
+SELECT t.eq('CA: 2 лида и продажа, CPL выше 1.5', (SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'cpl:ts1723362:%'), 1::bigint);
+SELECT t.eq('час до полуночи МСК не попал в расход US', (SELECT round(spend::numeric,2) FROM opt.cpl_alert_log WHERE campaign_id='ts1723313'), 25.00);
+SELECT t.eq('повтор в тот же день не шлётся', opt.cpl_alert_check(1.5, true), 0);
+
+-- CPL US вырос на 50%: было 25/3 = 8.33, станет 40/3 = 13.33
+UPDATE opt.ts_hour_spend SET spend=40 WHERE campaign_id='ts1723313' AND spend=25;
+SELECT t.eq('повтор, когда CPL хуже на 50%', opt.cpl_alert_check(1.5, true), 1);
+SELECT t.eq('повтор помечен', (SELECT count(*) FROM opt.outbox WHERE dedupe_key = 'cpl:ts1723313:' || (now() AT TIME ZONE 'Europe/Moscow')::date || ':2'), 1::bigint);

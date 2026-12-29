@@ -45,18 +45,19 @@ function normalizeConversion(row, opts = {}) {
   const campaignCol = opts.campaignCol || campaignToken;
   const binomToNet = opts.campaignMap?.binomToNet || new Map();
 
-  const subId = String(row.click_id ?? row.clickid ?? row.sub_id ?? row.clickId ?? '').trim();
+  // в /conversions нет click_id: id строки и есть номер клика
+  const subId = String(row.click_id ?? row.clickid ?? row.sub_id ?? row.clickId ?? (row.conversed_at !== undefined ? row.id : '') ?? '').trim();
   const rawStatus = row.status ?? row.cnv_status ?? row.conversion_status ?? 'lead';
   const status = String(rawStatus || 'lead').trim().toLowerCase() || 'lead';
-  const clickDt = row.click_time ?? row.click_datetime ?? row.clickDate ?? row.click_date ?? '';
-  const postbackDt = row.postback_time ?? row.postback_datetime ?? row.date ?? row.created_at ?? row.createdAt ?? clickDt ?? '';
+  const clickDt = row.click_time ?? row.click_datetime ?? row.clickDate ?? row.click_date ?? (row.conversed_at !== undefined ? row.clicked_at : '') ?? '';
+  const postbackDt = row.postback_time ?? row.postback_datetime ?? row.conversed_at ?? row.date ?? row.created_at ?? row.createdAt ?? clickDt ?? '';
   const convId = String(row.id ?? row.conversion_id ?? row.cnv_id ?? (subId ? `${subId}:${status}:${postbackDt}` : '')).trim();
   const revenue = row.payout ?? row.revenue ?? null;
 
   const zone = extractToken(row, zoneToken);
   let campaign = extractToken(row, campaignToken);
   if (!campaign) {
-    const bCampId = String(row.campaign_id ?? row.campaignId ?? '').trim();
+    const bCampId = String(row.campaign_id ?? row.campaignId ?? ((String(row.campaign ?? '').match(/\(id:(\d+)\)/) || [])[1] ?? '')).trim();
     if (bCampId && binomToNet.has(bCampId)) campaign = binomToNet.get(bCampId);
   }
 
@@ -280,23 +281,23 @@ async function listTrafficSources(baseUrl, apiKey, opts = {}) {
 }
 
 async function fetchConversions(baseUrl, apiKey, opts = {}) {
-  const limit = opts.limit || 500;
-  const maxPages = opts.maxPages || 200;
+  // Одна страница: выдача курсорная, limit не больше 3000. За 30 дней конверсий сейчас десятки.
+  const limit = Math.min(opts.limit || 3000, 3000);
   const all = [];
-  for (let page = 0; page < maxPages; page++) {
+  {
     const params = {
       datePreset: opts.from && opts.to ? 'custom_time' : (opts.datePreset || 'last_30_days'),
       dateFrom: opts.from ? `${opts.from} 00:00:00` : undefined,
       dateTo: opts.to ? `${opts.to} 23:59:59` : undefined,
       limit,
-      offset: page * limit,
     };
-    const res = await binomRequest(baseUrl, apiKey, '/conversion/list', params, opts);
-    if (res.status !== 200 || !Array.isArray(res.body)) {
+    // /conversions: на этом трекере /conversion/list всегда пуст. Ответ {rows, pageInfo}, limit не больше 3000.
+    const res = await binomRequest(baseUrl, apiKey, '/conversions', { ...params, limit: Math.min(limit, 3000), timezone: 'Europe/Moscow' }, opts);
+    const body = res.body && !Array.isArray(res.body) && Array.isArray(res.body.rows) ? res.body.rows : res.body;
+    if (res.status !== 200 || !Array.isArray(body)) {
       return { ok: false, status: res.status, body: res.body, rows: all };
     }
-    all.push(...res.body);
-    if (res.body.length < limit) break;
+    all.push(...body);
   }
   const normalized = all.map(r => normalizeConversion(r, opts));
   return { ok: true, status: 200, rawCount: all.length, rows: normalized };

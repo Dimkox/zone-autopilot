@@ -88,7 +88,7 @@ test('HTTP client calls Binom v2 endpoints with api-key header and aggregates da
         { id: 'totals', total_count: 1 },
       ]));
     }
-    if (req.url.startsWith('/public/api/v1/conversion/list')) {
+    if (req.url.startsWith('/public/api/v1/conversions')) {
       return res.end(JSON.stringify([
         { id: 1, click_id: 'sub1', campaign_id: 1855, status: 'lead', t1: '10:20', date: '2026-12-28 11:00:00', payout: 0 },
       ]));
