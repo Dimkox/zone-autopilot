@@ -1,0 +1,592 @@
+{
+  "id": "zaCollectBn00001",
+  "name": "10 Сбор: Binom",
+  "active": false,
+  "nodes": [
+    {
+      "name": "Каждый час :05",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "5 * * * *"
+            }
+          ]
+        }
+      },
+      "id": "zaBinom-0000",
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "name": "Запустить сейчас",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "parameters": {},
+      "id": "zaBinom-manual",
+      "position": [
+        0,
+        480
+      ]
+    },
+    {
+      "name": "Трекер Binom",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ ($env.TRACKER || 'keitaro').trim().toLowerCase() === 'binom' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "zaBinom-ifbn",
+      "position": [
+        180,
+        300
+      ]
+    },
+    {
+      "name": "Настройки из .env",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.sync_config($1::jsonb) AS campaigns",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify({campaign_ids: $env.YOUTARGET_CAMPAIGN_IDS, re_campaign_ids: $env.REACHEFFECT_CAMPAIGN_IDS, mode: $env.OPTIMIZER_MODE, target_lead: $env.TARGET_LEAD, target_qual: $env.TARGET_QUAL, target_cac: $env.TARGET_CAC, max_cac: $env.MAX_CAC, base_cpm: $env.BASE_CPM, max_cpm: $env.MAX_CPM, re_base_cpm: $env.REACHEFFECT_BASE_CPM, re_max_cpm: $env.REACHEFFECT_MAX_CPM, holdout_percent: $env.HOLDOUT_PERCENT})] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "id": "zaBinom-0001",
+      "position": [
+        380,
+        300
+      ]
+    },
+    {
+      "name": "Журнал конверсий Binom",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.BINOM_URL.replace(/\\/+$/, '') }}/public/api/v1/conversion/list",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "datePreset",
+              "value": "custom_time"
+            },
+            {
+              "name": "dateFrom",
+              "value": "={{ $now.setZone('Europe/Moscow').minus({days: 30}).toFormat('yyyy-MM-dd') }} 00:00:00"
+            },
+            {
+              "name": "dateTo",
+              "value": "={{ $now.setZone('Europe/Moscow').toFormat('yyyy-MM-dd') }} 23:59:59"
+            },
+            {
+              "name": "limit",
+              "value": "500"
+            },
+            {
+              "name": "offset",
+              "value": "0"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 60000,
+          "pagination": {
+            "pagination": {
+              "paginationMode": "updateAParameterInEachRequest",
+              "parameters": {
+                "parameters": [
+                  {
+                    "type": "qs",
+                    "name": "offset",
+                    "value": "={{ $pageCount * 500 }}"
+                  }
+                ]
+              },
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ !Array.isArray($response.body) || $response.body.length < 500 }}",
+              "limitPagesFetched": true,
+              "maxRequests": 200,
+              "requestInterval": 200
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "zaBinom000000001",
+          "name": "Binom API"
+        }
+      },
+      "id": "zaBinom-0002",
+      "position": [
+        600,
+        300
+      ]
+    },
+    {
+      "name": "Нормализовать конверсии",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "parameters": {
+        "jsCode": "const zt = $env.BINOM_ZONE_TOKEN || 'token_1';\nconst ct = $env.BINOM_CAMPAIGN_TOKEN || 'token_2';\nconst cmap = new Map();\nfor (const pair of String($env.BINOM_CAMPAIGN_MAP || '').split(',').map(s => s.trim()).filter(Boolean)) {\n  const i = pair.indexOf(':');\n  if (i > 0) cmap.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());\n}\nconst shortKey = t => { const m = String(t).match(/^token_(\\d+)$/i); return m ? 't' + m[1] : null; };\nconst tok = (r, t) => {\n  if (r[t] !== undefined && r[t] !== null) return String(r[t]);\n  const sk = shortKey(t);\n  if (sk && r[sk] !== undefined && r[sk] !== null) return String(r[sk]);\n  if (r.tokens && typeof r.tokens === 'object') {\n    if (r.tokens[t] != null) return String(r.tokens[t]);\n    if (sk && r.tokens[sk] != null) return String(r.tokens[sk]);\n    const idx = t.replace(/^token_/i, '');\n    if (r.tokens[idx] != null) return String(r.tokens[idx]);\n  }\n  return '';\n};\nconst rows = [];\nfor (const item of $input.all()) {\n  const raw = item.json;\n  const list = Array.isArray(raw) ? raw : (raw && (raw.click_id || raw.clickid || raw.sub_id || raw.id) ? [raw] : []);\n  for (const r of list) {\n    const subId = String(r.click_id ?? r.clickid ?? r.sub_id ?? r.clickId ?? '').trim();\n    if (!subId) continue;\n    const status = String(r.status ?? r.cnv_status ?? 'lead').trim().toLowerCase() || 'lead';\n    const clickDt = r.click_time ?? r.click_datetime ?? r.clickDate ?? '';\n    const pbDt = r.postback_time ?? r.postback_datetime ?? r.date ?? r.created_at ?? clickDt ?? '';\n    const convId = String(r.id ?? r.conversion_id ?? r.cnv_id ?? (subId + ':' + status + ':' + pbDt)).trim();\n    let camp = tok(r, ct);\n    if (!camp) {\n      const bId = String(r.campaign_id ?? r.campaignId ?? '').trim();\n      if (bId && cmap.has(bId)) camp = cmap.get(bId);\n    }\n    rows.push({\n      conversion_id: convId,\n      sub_id: subId,\n      status,\n      click_datetime: clickDt ? String(clickDt) : '',\n      postback_datetime: pbDt ? String(pbDt) : '',\n      revenue: r.payout ?? r.revenue ?? null,\n      [zt]: tok(r, zt),\n      [ct]: camp,\n    });\n  }\n}\nreturn [{ json: { rows } }];"
+      },
+      "id": "zaBinom-normc",
+      "position": [
+        820,
+        300
+      ]
+    },
+    {
+      "name": "Записать события",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.ingest_batch($1::jsonb, $2, $3) AS result",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.rows || []), $env.BINOM_ZONE_TOKEN || 'token_1', $env.BINOM_CAMPAIGN_TOKEN || 'token_2'] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "id": "zaBinom-0003",
+      "position": [
+        1040,
+        300
+      ]
+    },
+    {
+      "name": "Загрузка завершена",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.mark_events_loaded()",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "id": "zaBinom-0004",
+      "position": [
+        1240,
+        300
+      ]
+    },
+    {
+      "name": "Дни для кликов ленда",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT DISTINCT to_char(d, 'YYYY-MM-DD') AS day FROM opt.campaign_cfg c, generate_series(current_date-14, current_date-1, interval '1 day') d WHERE c.network<>'other' AND opt.eff_mode(c) <> 'off' AND EXISTS (SELECT 1 FROM opt.zone_spend s WHERE s.campaign_id=c.campaign_id AND s.stat_date=d::date) AND (d::date = current_date-1 OR NOT EXISTS (SELECT 1 FROM opt.zone_visit v WHERE v.campaign_id=c.campaign_id AND v.stat_date=d::date AND v.loaded_at >= d::date+1)) ORDER BY 1 DESC",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "id": "zaBinom-days",
+      "position": [
+        1440,
+        300
+      ]
+    },
+    {
+      "name": "Есть дни",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ !!$json.day }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "zaBinom-ifdays",
+      "position": [
+        1640,
+        300
+      ]
+    },
+    {
+      "name": "Список кампаний Binom",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.BINOM_URL.replace(/\\/+$/, '') }}/public/api/v1/info/campaign",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "zaBinom000000001",
+          "name": "Binom API"
+        }
+      },
+      "id": "zaBinom-camps",
+      "position": [
+        1840,
+        300
+      ]
+    },
+    {
+      "name": "Пары день-кампания",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "parameters": {
+        "jsCode": "const days = $('Есть дни').all().map(i => i.json.day).filter(Boolean);\nconst cmap = new Map();\nfor (const pair of String($env.BINOM_CAMPAIGN_MAP || '').split(',').map(s => s.trim()).filter(Boolean)) {\n  const i = pair.indexOf(':');\n  if (i > 0) cmap.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());\n}\nlet bIds = [...cmap.keys()];\nif (!bIds.length) {\n  bIds = $input.all()\n    .map(i => i.json)\n    .filter(c => c && c.id !== 'totals' && !c.is_deleted && c.id != null)\n    .map(c => String(c.id));\n}\nconst out = [];\nfor (const day of days) {\n  for (const bId of bIds) {\n    out.push({ json: { day, binom_campaign_id: bId, net_campaign_id: cmap.get(bId) || '' } });\n  }\n}\nreturn out;"
+      },
+      "id": "zaBinom-pairs",
+      "position": [
+        2040,
+        300
+      ]
+    },
+    {
+      "name": "Отчёт по зонам Binom",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.BINOM_URL.replace(/\\/+$/, '') }}/public/api/v1/report/campaign",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "datePreset",
+              "value": "custom_time"
+            },
+            {
+              "name": "dateFrom",
+              "value": "={{ $json.day }} 00:00:00"
+            },
+            {
+              "name": "dateTo",
+              "value": "={{ $json.day }} 23:59:59"
+            },
+            {
+              "name": "timezone",
+              "value": "Europe/Moscow"
+            },
+            {
+              "name": "sortColumn",
+              "value": "clicks"
+            },
+            {
+              "name": "sortType",
+              "value": "desc"
+            },
+            {
+              "name": "ids[]",
+              "value": "={{ $json.binom_campaign_id }}"
+            },
+            {
+              "name": "groupings[]",
+              "value": "={{ $env.BINOM_ZONE_TOKEN || 'token_1' }}"
+            },
+            {
+              "name": "limit",
+              "value": "50000"
+            },
+            {
+              "name": "offset",
+              "value": "0"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 60000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 300
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "zaBinom000000001",
+          "name": "Binom API"
+        }
+      },
+      "id": "zaBinom-visits",
+      "position": [
+        2240,
+        300
+      ]
+    },
+    {
+      "name": "Собрать визиты по дням",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "parameters": {
+        "jsCode": "const zt = $env.BINOM_ZONE_TOKEN || 'token_1';\nconst ct = $env.BINOM_CAMPAIGN_TOKEN || 'token_2';\nconst pairs = $('Пары день-кампания').all().map(i => i.json);\nconst responses = $input.all().map(i => i.json);\nconst byDay = new Map();\nfor (let i = 0; i < pairs.length; i++) {\n  const p = pairs[i], resp = responses[i] || {};\n  if (!byDay.has(p.day)) byDay.set(p.day, { rows: [], total: 0, error: null });\n  const agg = byDay.get(p.day);\n  const body = resp.body;\n  if (!body || !Array.isArray(body.report)) {\n    agg.error = body?.errors?.message || resp.error?.message || 'нет ответа Binom';\n    continue;\n  }\n  const cnt = Number(body.totals?.total_count ?? body.report.length);\n  agg.total += Number.isFinite(cnt) ? cnt : body.report.length;\n  for (const r of body.report) {\n    if (!r || r.id === 'totals') continue;\n    agg.rows.push({\n      [zt]: String(r.name ?? r[zt] ?? '').trim(),\n      [ct]: p.net_campaign_id || String(r[ct] ?? '').trim(),\n      clicks: Number(r.clicks ?? 0),\n      lp_clicks: Number(r.lander_clicks ?? r.lp_clicks ?? 0),\n      bots: Number(r.bots ?? 0),\n    });\n  }\n}\nreturn [...byDay.entries()].map(([day, agg]) => ({\n  json: { day, body: agg.error ? { error: agg.error } : { rows: agg.rows, total: agg.total } }\n}));"
+      },
+      "id": "zaBinom-aggv",
+      "position": [
+        2440,
+        300
+      ]
+    },
+    {
+      "name": "Записать клики ленда",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT c.campaign_id, opt.load_visits(c.campaign_id, $1::date, $2::jsonb, $3, $4) AS zones FROM opt.campaign_cfg c WHERE c.network<>'other' AND opt.eff_mode(c) <> 'off'",
+        "options": {
+          "queryReplacement": "={{ [$json.day, JSON.stringify($json.body), $env.BINOM_ZONE_TOKEN || 'token_1', $env.BINOM_CAMPAIGN_TOKEN || 'token_2'] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "id": "zaBinom-loadv",
+      "position": [
+        2640,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Каждый час :05": {
+      "main": [
+        [
+          {
+            "node": "Трекер Binom",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Запустить сейчас": {
+      "main": [
+        [
+          {
+            "node": "Трекер Binom",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Трекер Binom": {
+      "main": [
+        [
+          {
+            "node": "Настройки из .env",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Настройки из .env": {
+      "main": [
+        [
+          {
+            "node": "Журнал конверсий Binom",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Журнал конверсий Binom": {
+      "main": [
+        [
+          {
+            "node": "Нормализовать конверсии",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Нормализовать конверсии": {
+      "main": [
+        [
+          {
+            "node": "Записать события",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Записать события": {
+      "main": [
+        [
+          {
+            "node": "Загрузка завершена",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Загрузка завершена": {
+      "main": [
+        [
+          {
+            "node": "Дни для кликов ленда",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Дни для кликов ленда": {
+      "main": [
+        [
+          {
+            "node": "Есть дни",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть дни": {
+      "main": [
+        [
+          {
+            "node": "Список кампаний Binom",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Список кампаний Binom": {
+      "main": [
+        [
+          {
+            "node": "Пары день-кампания",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Пары день-кампания": {
+      "main": [
+        [
+          {
+            "node": "Отчёт по зонам Binom",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Отчёт по зонам Binom": {
+      "main": [
+        [
+          {
+            "node": "Собрать визиты по дням",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Собрать визиты по дням": {
+      "main": [
+        [
+          {
+            "node": "Записать клики ленда",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "saveManualExecutions": true
+  }
+}

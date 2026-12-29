@@ -306,6 +306,40 @@
         1840,
         300
       ]
+    },
+    {
+      "name": "Трекер Keitaro",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ ($env.TRACKER || 'keitaro').trim().toLowerCase() === 'keitaro' }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "zaCollec-ifkt",
+      "position": [
+        120,
+        300
+      ]
     }
   ],
   "connections": {
@@ -313,7 +347,7 @@
       "main": [
         [
           {
-            "node": "Настройки из .env",
+            "node": "Трекер Keitaro",
             "type": "main",
             "index": 0
           }
@@ -357,7 +391,7 @@
       "main": [
         [
           {
-            "node": "Настройки из .env",
+            "node": "Трекер Keitaro",
             "type": "main",
             "index": 0
           }
@@ -402,6 +436,17 @@
         [
           {
             "node": "Записать клики ленда",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Трекер Keitaro": {
+      "main": [
+        [
+          {
+            "node": "Настройки из .env",
             "type": "main",
             "index": 0
           }

@@ -51,28 +51,55 @@ const NEED = ['account.read', 'stats.read', 'campaigns.read', 'campaigns.toggle'
       if (top) { if (!(+top >= Math.max(...b, 0))) say('НЕТ', `кампания ${id}: REACHEFFECT_MAX_CPM=${top} ниже нынешней ставки ${b}. Поднимите потолок или оставьте его пустым`); else if (d > 0) say('ок', `ставку поднимаю сам до ${top}, дневной бюджет ${d}`); }
     }
   });
-  await safe('Keitaro', async () => {
-    const zp = E.KEITARO_ZONE_PARAM || 'sub_id_1', cp = E.KEITARO_CAMPAIGN_PARAM || 'sub_id_2';
-    const v = await call(`${E.KEITARO_URL.replace(/\/+$/, '')}/admin_api/v1/report/build`, { method: 'POST', headers: { 'Api-Key': E.KEITARO_API_KEY, 'content-type': 'application/json' },
-      body: JSON.stringify({ range: { from: msk(7), to: msk(0), timezone: 'Europe/Moscow' }, metrics: ['clicks', 'lp_clicks', 'bots'], grouping: [zp, cp], sort: [{ name: 'clicks', order: 'DESC' }], limit: 1000, offset: 0 }) });
-    const ours = r => /^\d+(:|%3A)/i.test(r[zp] || '') || (RE.includes(String(r[cp] || '').replace(/^re/, '')) && RE.length > 0);
-    const vr = (Array.isArray(v.b?.rows) ? v.b.rows : []).filter(ours), sum = f => vr.reduce((a, r) => a + +(r[f] || 0), 0);
-    if (v.s !== 200 || !Array.isArray(v.b?.rows)) say('!', `Keitaro: отчёт по кликам ленда, ответ ${v.s}. Запуску не мешает, но мусорные зоны будут отсеиваться медленнее`);
-    else if (!vr.length) say('!', 'Keitaro: визитов с кампаний автопилота за 7 дней нет');
-    else say(sum('lp_clicks') ? 'ок' : '!', `Keitaro: визитов из зон ${sum('clicks')}, кликов с ленда ${sum('lp_clicks')}${sum('lp_clicks') ? '' : '. Кнопка ведёт в бота мимо Keitaro: проверьте, что в ней {offer}'}`);
-    const k = await call(`${E.KEITARO_URL.replace(/\/+$/, '')}/admin_api/v1/conversions/log`, { method: 'POST', headers: { 'Api-Key': E.KEITARO_API_KEY, 'content-type': 'application/json' },
-      body: JSON.stringify({ range: { from: msk(30), to: msk(0), timezone: 'Europe/Moscow' }, columns: ['conversion_id', 'sub_id', 'status', 'click_datetime', 'postback_datetime', 'revenue', zp, cp], sort: [{ name: 'postback_datetime', order: 'DESC' }], limit: 500, offset: 0 }) });
-    const rows = k.b?.rows ?? k.b; if (k.s !== 200 || !Array.isArray(rows)) return say('НЕТ', `Keitaro: журнал конверсий, ответ ${k.s} ${JSON.stringify(k.b || '').slice(0, 200)}`);
-    say('ок', `Keitaro: журнал конверсий читается, последних записей ${rows.length}`); if (!rows.length) return say('!', 'конверсий за 30 дней нет: проверить статусы и зоны пока не на чем');
-    const miss = ['sub_id', 'status', 'click_datetime', 'postback_datetime', 'conversion_id'].filter(c => rows.every(r => r[c] === undefined)); if (miss.length) say('НЕТ', `Keitaro не вернул колонки: ${miss.join(', ')}`);
-    const known = ['lead', 'reg', 'registration', 'reject', 'rejected', 'sale', 'trash'], st = {}; for (const r of rows) st[r.status] = (st[r.status] || 0) + 1;
-    for (const [s, n] of Object.entries(st)) say(known.includes(String(s).toLowerCase()) ? 'ок' : 'НЕТ', `статус «${s}»: ${n}${known.includes(String(s).toLowerCase()) ? '' : ', неизвестен. Добавьте его в opt.status_map'}`);
-    const pop = rows.filter(r => /^\d+(:|%3A)/i.test(r[zp] || '')); if (YT.length) say(pop.length ? 'ок' : '!', `зона YouTarget в ${zp}: у ${pop.length} из ${rows.length}`);
-    if (RE.length) { const own = rows.filter(r => RE.includes(String(r[cp] || '').replace(/^re/, '')) && !pop.includes(r)), src = own.filter(r => r[zp]).length; say(own.length && src ? 'ок' : '!', `лидов ReachEffect по номеру кампании в ${cp}: ${own.length}, из них с источником в ${zp}: ${src}${own.length ? '' : '. Без номера кампании лиды этой сети не опознать: в ссылке нужен re{campaignid}'}`); }
-    if (pop.length) { const camp = pop.filter(r => r[cp]).length; say(camp ? 'ок' : '!', `ID кампании в ${cp}: у ${camp} из ${pop.length}${camp ? '' : '. С одной кампанией это не мешает'}`); }
-    const p = (n, f) => rows.filter(r => f(String(r.status).toLowerCase())).length; const regs = new Set(rows.filter(r => /^reg/.test(r.status)).map(r => r.sub_id)), leads = new Set(rows.filter(r => r.status === 'lead').map(r => r.sub_id));
-    const lost = [...regs].filter(x => !leads.has(x)).length; if (lost) say('!', `у ${lost} квалификаций нет отдельного лида в Keitaro: выгрузка перезаписывает старт диалога. Автопилот восстановит его сам, но отчёты Keitaro занижены`);
-  });
+  const tracker = (E.TRACKER || 'keitaro').trim().toLowerCase();
+  if (tracker !== 'keitaro' && tracker !== 'binom') say('НЕТ', `TRACKER=${E.TRACKER}: поддерживаются только keitaro и binom`);
+  if (tracker === 'binom') {
+    const binom = require('./binom');
+    await safe('Binom', async () => {
+      if (!E.BINOM_URL || !E.BINOM_API_KEY) return say('НЕТ', 'Binom: заполните BINOM_URL и BINOM_API_KEY в .env');
+      const zt = E.BINOM_ZONE_TOKEN || 'token_1', ct = E.BINOM_CAMPAIGN_TOKEN || 'token_2';
+      const cmap = binom.parseCampaignMap(E.BINOM_CAMPAIGN_MAP);
+      const camps = await binom.listCampaigns(E.BINOM_URL, E.BINOM_API_KEY);
+      if (!camps.ok) return say('НЕТ', `Binom: список кампаний, ответ ${camps.status}. Проверьте BINOM_URL и BINOM_API_KEY`);
+      say('ок', `Binom v2: подключён, активных кампаний ${camps.campaigns.length}${cmap.binomToNet.size ? `, в BINOM_CAMPAIGN_MAP: ${cmap.binomToNet.size}` : ''}`);
+      const vis = await binom.fetchVisitsReport(E.BINOM_URL, E.BINOM_API_KEY, { from: msk(7), to: msk(0), zoneToken: zt, campaignToken: ct, campaignMap: cmap });
+      if (!vis.ok || vis.report.error) say('!', `Binom: отчёт по кликам ленда (${vis.report?.error || vis.status}). Запуску не мешает, но мусорные зоны будут отсеиваться медленнее`);
+      else if (!vis.report.rows.length) say('!', 'Binom: визитов по кампаниям за 7 дней нет');
+      else {
+        const clicks = vis.report.rows.reduce((a, r) => a + +(r.clicks || 0), 0);
+        const lp = vis.report.rows.reduce((a, r) => a + +(r.lp_clicks || 0), 0);
+        say(lp ? 'ок' : '!', `Binom: визитов из зон ${clicks}, кликов с ленда ${lp}`);
+      }
+      const convs = await binom.fetchConversions(E.BINOM_URL, E.BINOM_API_KEY, { from: msk(30), to: msk(0), zoneToken: zt, campaignToken: ct, campaignMap: cmap, maxPages: 1 });
+      if (!convs.ok) return say('НЕТ', `Binom: список конверсий, ответ ${convs.status}`);
+      say('ок', `Binom: журнал конверсий читается, последних записей ${convs.rows.length}`);
+      if (!convs.rows.length) say('!', 'конверсий за 30 дней нет: проверить статусы и зоны пока не на чем');
+    });
+  } else {
+    await safe('Keitaro', async () => {
+      const zp = E.KEITARO_ZONE_PARAM || 'sub_id_1', cp = E.KEITARO_CAMPAIGN_PARAM || 'sub_id_2';
+      const v = await call(`${E.KEITARO_URL.replace(/\/+$/, '')}/admin_api/v1/report/build`, { method: 'POST', headers: { 'Api-Key': E.KEITARO_API_KEY, 'content-type': 'application/json' },
+        body: JSON.stringify({ range: { from: msk(7), to: msk(0), timezone: 'Europe/Moscow' }, metrics: ['clicks', 'lp_clicks', 'bots'], grouping: [zp, cp], sort: [{ name: 'clicks', order: 'DESC' }], limit: 1000, offset: 0 }) });
+      const ours = r => /^\d+(:|%3A)/i.test(r[zp] || '') || (RE.includes(String(r[cp] || '').replace(/^re/, '')) && RE.length > 0);
+      const vr = (Array.isArray(v.b?.rows) ? v.b.rows : []).filter(ours), sum = f => vr.reduce((a, r) => a + +(r[f] || 0), 0);
+      if (v.s !== 200 || !Array.isArray(v.b?.rows)) say('!', `Keitaro: отчёт по кликам ленда, ответ ${v.s}. Запуску не мешает, но мусорные зоны будут отсеиваться медленнее`);
+      else if (!vr.length) say('!', 'Keitaro: визитов с кампаний автопилота за 7 дней нет');
+      else say(sum('lp_clicks') ? 'ок' : '!', `Keitaro: визитов из зон ${sum('clicks')}, кликов с ленда ${sum('lp_clicks')}${sum('lp_clicks') ? '' : '. Кнопка ведёт в бота мимо Keitaro: проверьте, что в ней {offer}'}`);
+      const k = await call(`${E.KEITARO_URL.replace(/\/+$/, '')}/admin_api/v1/conversions/log`, { method: 'POST', headers: { 'Api-Key': E.KEITARO_API_KEY, 'content-type': 'application/json' },
+        body: JSON.stringify({ range: { from: msk(30), to: msk(0), timezone: 'Europe/Moscow' }, columns: ['conversion_id', 'sub_id', 'status', 'click_datetime', 'postback_datetime', 'revenue', zp, cp], sort: [{ name: 'postback_datetime', order: 'DESC' }], limit: 500, offset: 0 }) });
+      const rows = k.b?.rows ?? k.b; if (k.s !== 200 || !Array.isArray(rows)) return say('НЕТ', `Keitaro: журнал конверсий, ответ ${k.s} ${JSON.stringify(k.b || '').slice(0, 200)}`);
+      say('ок', `Keitaro: журнал конверсий читается, последних записей ${rows.length}`); if (!rows.length) return say('!', 'конверсий за 30 дней нет: проверить статусы и зоны пока не на чем');
+      const miss = ['sub_id', 'status', 'click_datetime', 'postback_datetime', 'conversion_id'].filter(c => rows.every(r => r[c] === undefined)); if (miss.length) say('НЕТ', `Keitaro не вернул колонки: ${miss.join(', ')}`);
+      const known = ['lead', 'reg', 'registration', 'reject', 'rejected', 'sale', 'trash'], st = {}; for (const r of rows) st[r.status] = (st[r.status] || 0) + 1;
+      for (const [s, n] of Object.entries(st)) say(known.includes(String(s).toLowerCase()) ? 'ок' : 'НЕТ', `статус «${s}»: ${n}${known.includes(String(s).toLowerCase()) ? '' : ', неизвестен. Добавьте его в opt.status_map'}`);
+      const pop = rows.filter(r => /^\d+(:|%3A)/i.test(r[zp] || '')); if (YT.length) say(pop.length ? 'ок' : '!', `зона YouTarget в ${zp}: у ${pop.length} из ${rows.length}`);
+      if (RE.length) { const own = rows.filter(r => RE.includes(String(r[cp] || '').replace(/^re/, '')) && !pop.includes(r)), src = own.filter(r => r[zp]).length; say(own.length && src ? 'ок' : '!', `лидов ReachEffect по номеру кампании в ${cp}: ${own.length}, из них с источником в ${zp}: ${src}${own.length ? '' : '. Без номера кампании лиды этой сети не опознать: в ссылке нужен re{campaignid}'}`); }
+      if (pop.length) { const camp = pop.filter(r => r[cp]).length; say(camp ? 'ок' : '!', `ID кампании в ${cp}: у ${camp} из ${pop.length}${camp ? '' : '. С одной кампанией это не мешает'}`); }
+      const p = (n, f) => rows.filter(r => f(String(r.status).toLowerCase())).length; const regs = new Set(rows.filter(r => /^reg/.test(r.status)).map(r => r.sub_id)), leads = new Set(rows.filter(r => r.status === 'lead').map(r => r.sub_id));
+      const lost = [...regs].filter(x => !leads.has(x)).length; if (lost) say('!', `у ${lost} квалификаций нет отдельного лида в Keitaro: выгрузка перезаписывает старт диалога. Автопилот восстановит его сам, но отчёты Keitaro занижены`);
+    });
+  
+  }
   if (E.TELEGRAM_BOT_TOKEN && !E.TELEGRAM_CHAT_ID) say('НЕТ', 'Telegram: TELEGRAM_CHAT_ID пуст. Номер чата покажет make chat-id');
   else if (E.TELEGRAM_BOT_TOKEN) {
     let c, err; for (let i = 0; i < 3 && !c; i++) try { c = await call(`${E.TELEGRAM_API_URL}/bot${E.TELEGRAM_BOT_TOKEN}/getChat?chat_id=${encodeURIComponent(E.TELEGRAM_CHAT_ID)}`); } catch (e) { err = e.cause?.code || e.name; }
