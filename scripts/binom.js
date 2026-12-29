@@ -229,12 +229,13 @@ function proxyFetch(target, options, proxy) {
         secure.on('error', fail);
         secure.once('secureConnect', () => {
           if (done) return;
+          const agent = new https.Agent({ keepAlive: false });
+          agent.createConnection = () => secure;
           const req = https.request({
             host, port, servername: net.isIP(host) ? undefined : host,
             method: 'GET', path: url.pathname + url.search,
             headers: { ...headers, host: url.host },
-            agent: false,
-            createConnection: () => secure,
+            agent,
           }, receive);
           req.on('error', fail);
           req.end();
