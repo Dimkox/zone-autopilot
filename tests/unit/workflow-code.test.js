@@ -167,6 +167,43 @@ test('расход Remoby: медленная сеть — узел падает
 });
 
 // ===== Binom: журнал конверсий =====
+// ===== 46: запись в Remoby укладывается в лимит времени узла =====
+const rmWrite = () => node(workflow('46-apply-remoby.json'), 'rma-write').parameters.jsCode;
+const rmDecisions = n => Array.from({ length: n }, (_, i) => ({ json: { decision_id: 100 + i, campaign_id: 'rm55', net_id: '55', action: 'kill', unit_id: String(i + 1),
+  method: 'PATCH', path: '/campaigns/55/traffic_units', body: { items: [{ traffic_unit_id: i + 1, excluded: true }] }, verify_path: '/campaigns/55/traffic_units' } }));
+const rmKey = { env: { REMOBY_API_KEY: 'k' } };
+
+test('46: запись в Remoby — на каждое решение запись, затем контрольное чтение', async () => {
+  const r = await run(rmWrite(), { ...rmKey, items: rmDecisions(2), http: [ok({ items: [{ ok: true }] }), ok({ items: [{ status: 'excluded' }] }), ok({ items: [{ ok: true }] }), { statusCode: 403, body: { detail: 'no' } }] });
+  assert.deepEqual(r.calls.slice(0, 2).map(c => [c.method, c.url, c.headers.Authorization]), [['PATCH', 'https://api.remoby.com/v1/campaigns/55/traffic_units', 'Bearer k'], ['GET', 'https://api.remoby.com/v1/campaigns/55/traffic_units', 'Bearer k']]);
+  assert.deepEqual(r.calls[0].body, { items: [{ traffic_unit_id: 1, excluded: true }] });
+  assert.deepEqual(r.out.map(x => x.json), [
+    { decision_id: 100, code: 200, reply: { items: [{ ok: true }] }, verify: { items: [{ status: 'excluded' }] } },
+    { decision_id: 101, code: 200, reply: { items: [{ ok: true }] }, verify: { verify_status: 403 } }]);
+  assert.ok(r.waits.length === 4 && r.waits.every(w => w === 250), 'пауза 250 мс перед каждым запросом');
+});
+
+test('46: запись в Remoby — медленная сеть: узел останавливается раньше 300 секунд, остаток ждёт следующего запуска', async () => {
+  // по 40,5 секунд на решение: пятое начинается в 162 секунды, на шестое времени нет
+  const r = await run(rmWrite(), { ...rmKey, items: rmDecisions(40), http: Array.from({ length: 80 }, () => ok({ items: [] })), clock: { httpMs: 20000 } });
+  assert.equal(r.calls.length, 10);
+  assert.deepEqual(r.out.map(x => x.json.decision_id), [100, 101, 102, 103, 104]);
+  assert.ok(r.elapsed === 202500, 'прошло ' + r.elapsed + ' мс');
+});
+
+test('46: запись в Remoby — ожидание после 429 не выходит за конец времени узла', async () => {
+  const slow = ms => ({ ms, resp: { statusCode: 429, headers: { 'retry-after': '60' }, body: { detail: 'slow down' } } });
+  // до конца времени узла больше минуты: узел ждёт Retry-After и повторяет
+  const r = await run(rmWrite(), { ...rmKey, items: rmDecisions(1), http: [slow(150000), ok({ items: [{ ok: true }] }), ok({ items: [{ status: 'excluded' }] })], clock: { httpMs: 0 } });
+  assert.equal(r.out[0].json.code, 200);
+  assert.ok(r.elapsed === 210750, 'прошло ' + r.elapsed + ' мс');
+  // до конца времени меньше минуты: ожидания и повтора нет, 429 уходит в rm_finish, решение вернётся в очередь
+  const r2 = await run(rmWrite(), { ...rmKey, items: rmDecisions(1), http: [slow(175000)], clock: { httpMs: 0 } });
+  assert.deepEqual(r2.out[0].json, { decision_id: 100, code: 429, reply: { detail: 'slow down' }, verify: { verify_status: null } });
+  assert.equal(r2.calls.length, 1);
+  assert.ok(r2.elapsed === 175250, 'прошло ' + r2.elapsed + ' мс');
+});
+
 const binomCode = () => node(workflow('10-collect-binom.json'), 'zaBinom-normc').parameters.jsCode;
 const binomEnv = { BINOM_ZONE_TOKEN: 'token_1', BINOM_CAMPAIGN_TOKEN: 'token_2', BINOM_CAMPAIGN_MAP: '1855:86690' };
 const binom = async (json, http) => run(binomCode(), { items: [{ json }], env: binomEnv, http });
