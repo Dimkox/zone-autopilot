@@ -8,7 +8,7 @@ const ids = (s, cut) => (s || '').split(',').map(x => x.trim().replace(cut || ''
 const NEED = ['account.read', 'stats.read', 'campaigns.read', 'campaigns.toggle', 'creatives.read', 'tracking.read', 'tracking.write'];
 (async () => {
   const YT = ids(E.YOUTARGET_CAMPAIGN_IDS), RE = ids(E.REACHEFFECT_CAMPAIGN_IDS, /^re/), TS = ids(E.TRAFFICSTARS_CAMPAIGN_IDS, /^ts/), KD = ids(E.KADAM_CAMPAIGN_IDS, /^kd/), RM = ids(E.REMOBY_CAMPAIGN_IDS, /^rm/);
-  if (!YT.length && !RE.length && !TS.length && !KD.length) say('НЕТ', 'нет ни одной кампании: заполните YOUTARGET_CAMPAIGN_IDS, REACHEFFECT_CAMPAIGN_IDS, TRAFFICSTARS_CAMPAIGN_IDS, KADAM_CAMPAIGN_IDS или REMOBY_CAMPAIGN_IDS');
+  if (!YT.length && !RE.length && !TS.length && !KD.length && !RM.length) say('НЕТ', 'нет ни одной кампании: заполните YOUTARGET_CAMPAIGN_IDS, REACHEFFECT_CAMPAIGN_IDS, TRAFFICSTARS_CAMPAIGN_IDS, KADAM_CAMPAIGN_IDS или REMOBY_CAMPAIGN_IDS');
   if (E.YOUTARGET_API_TOKEN && !YT.length) say('!', 'YouTarget: ключ есть, а YOUTARGET_CAMPAIGN_IDS пуст. Эта сеть не управляется');
   if (E.REACHEFFECT_API_KEY && !RE.length) say('!', 'ReachEffect: ключ есть, а REACHEFFECT_CAMPAIGN_IDS пуст. Эта сеть не управляется');
   if (E.TRAFFICSTARS_REFRESH_TOKEN && !TS.length) say('!', 'TrafficStars: токен есть, а TRAFFICSTARS_CAMPAIGN_IDS пуст. Эта сеть не собирается');
@@ -73,6 +73,10 @@ const NEED = ['account.read', 'stats.read', 'campaigns.read', 'campaigns.toggle'
     if (me.s !== 200) return say('НЕТ', `Kadam: проверка ключа, ответ ${me.s}`);
     const acc = me.b?.data || {};
     say('ок', `Kadam: ключ принят, аккаунт ${acc.id}, баланс ${acc.balance} ${String(acc.currency || '').toUpperCase()}, часовой пояс UTC${Number(acc.timezone) >= 0 ? '+' : ''}${acc.timezone ?? 0}`);
+    // расход Kadam записывается в валюте аккаунта без пересчёта, а цели и ставки в .env заданы в USD
+    if (String(acc.currency || '').toUpperCase() !== 'USD') say('!', `Kadam: валюта аккаунта ${acc.currency || 'не указана'}, а цели и ставки в .env в долларах. Расход сравнивается с ними без пересчёта`);
+    // домен в CAMPAIGN_DOMAIN: пусто = ссылки кампаний не проверяем
+    const home = (E.CAMPAIGN_DOMAIN || '').trim().toLowerCase();
     for (const id of KD) {
       const c = await call(`${kb}/campaigns/${id}`, kh);
       if (c.s !== 200) { say('НЕТ', `Kadam: кампания ${id}, ответ ${c.s}. Проверьте номер`); continue; }
@@ -80,7 +84,7 @@ const NEED = ['account.read', 'stats.read', 'campaigns.read', 'campaigns.toggle'
       const pm = { 0: 'CPC', 2: 'CPM', 4: 'CPA Target' }[d.cpType] || d.cpType;
       const bids = Array.isArray(d.bids) ? d.bids.map(x => x.bid).join('/') : '—';
       say('ок', `Kadam: кампания ${id} «${d.name}», оплата ${pm}, ставка ${bids}, статус ${d.status === 10 ? 'активна' : d.status}, дневной лимит ${d.dayMoneyLimit ?? '—'}`);
-      if (d.url && !/wowbox\.space/.test(d.url)) say('!', `Kadam: кампания ${id} ведёт не на wowbox.space`);
+      if (home && d.url && !String(d.url).toLowerCase().includes(home)) say('!', `Kadam: кампания ${id} ведёт не на ${home}`);
     }
     if ((E.TRACKER || '').trim().toLowerCase() === 'binom') {
       const map = String(E.BINOM_CAMPAIGN_MAP || '');
