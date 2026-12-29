@@ -5,8 +5,43 @@ SET search_path = opt, public;
 ALTER TABLE campaign_cfg DROP CONSTRAINT campaign_cfg_network;
 ALTER TABLE campaign_cfg ADD CONSTRAINT campaign_cfg_network CHECK (network IN ('youtarget','reacheffect','trafficstars','other'));
 
+DROP VIEW opt.v_campaign_status;
 ALTER TABLE campaign_cfg DROP COLUMN net_id;
 ALTER TABLE campaign_cfg ADD COLUMN net_id text GENERATED ALWAYS AS (regexp_replace(campaign_id,'^(re|ts)','')) STORED;
+CREATE OR REPLACE VIEW v_campaign_status AS
+WITH a AS (
+  SELECT c.*,
+    (SELECT coalesce(sum(spend),0)::float8 FROM opt.v_day_spend s WHERE s.campaign_id=c.campaign_id
+       AND s.stat_date >= current_date-c.lookback_days AND s.stat_date < current_date-c.sale_lag_days AND s.stat_date <= c.quality_through) AS spend_matured,
+    (SELECT count(DISTINCT e.subid) FROM opt.event e JOIN opt.click k USING (subid) WHERE k.campaign_id=c.campaign_id AND e.type='sale'
+       AND k.clicked_at >= current_date-c.lookback_days) AS sales,
+    (SELECT coalesce(sum(spend),0)::float8 FROM opt.v_day_spend s WHERE s.campaign_id=c.campaign_id
+       AND s.stat_date >= current_date-c.lookback_days AND s.stat_date < current_date) AS spend,
+    (SELECT coalesce(sum(spend),0)::float8 FROM opt.v_day_spend s WHERE s.campaign_id=c.campaign_id
+       AND s.stat_date >= current_date-7 AND s.stat_date < current_date) AS spend_7d,
+    (SELECT min(stat_date) FROM opt.v_day_spend s WHERE s.campaign_id=c.campaign_id AND s.spend>0) AS first_day,
+    (SELECT count(DISTINCT e.subid) FROM opt.event e JOIN opt.click k USING (subid) WHERE k.campaign_id=c.campaign_id AND e.type='message'
+       AND k.clicked_at >= current_date-c.lookback_days AND k.clicked_at < current_date) AS leads,
+    (SELECT count(DISTINCT e.subid) FROM opt.event e JOIN opt.click k USING (subid) WHERE k.campaign_id=c.campaign_id AND e.type='message'
+       AND k.clicked_at >= current_date-7 AND k.clicked_at < current_date) AS leads_7d,
+    (SELECT count(DISTINCT e.subid) FROM opt.event e JOIN opt.click k USING (subid) WHERE k.campaign_id=c.campaign_id AND e.type='qualified'
+       AND k.clicked_at >= current_date-c.lookback_days AND k.clicked_at < current_date) AS quals,
+    (SELECT count(DISTINCT e.subid) FROM opt.event e JOIN opt.click k USING (subid) WHERE k.campaign_id=c.campaign_id AND e.type='sale'
+       AND k.clicked_at >= current_date-c.lookback_days AND k.clicked_at < current_date-c.sale_lag_days AND k.clicked_at < c.quality_through+1) AS sales_matured,
+    opt.eff_mode(c) AS eff
+  FROM opt.campaign_cfg c)
+SELECT campaign_id, eff AS mode, spend, leads, quals, sales, spend_7d, leads_7d, spend_matured,
+  spend/nullif(leads,0) AS cost_per_lead, spend_7d/nullif(leads_7d,0) AS cost_per_lead_7d, spend/nullif(quals,0) AS cost_per_qual, spend/nullif(sales,0) AS cac,
+  target_msg, target_qual, target_sale, max_cac, paused_at,
+  CASE WHEN opt.poisson_cdf(sales_matured, spend_matured/max_cac) <= alpha THEN 'stop'
+       WHEN opt.poisson_cdf(sales_matured, spend_matured/target_sale) <= alpha THEN 'above_target' ELSE 'ok' END AS sale_status,
+  -- остановка по лидам: только после недели работы, чтобы чистка зон успела сработать
+  CASE WHEN first_day <= current_date-7 AND spend_7d >= lead_stop_spend
+         AND opt.poisson_cdf(leads_7d, spend_7d/(target_msg*max_cac/target_sale)) <= alpha THEN 'stop'
+       WHEN opt.poisson_cdf(leads_7d, spend_7d/target_msg) <= alpha THEN 'above_target' ELSE 'ok' END AS lead_status,
+  sales_matured
+FROM a WHERE network<>'other';
+
 
 CREATE OR REPLACE FUNCTION net_name(p text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
   SELECT CASE p
