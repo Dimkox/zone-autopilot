@@ -59,6 +59,8 @@ x-n8n: &n8n
     TRAFFICSTARS_BASE_CPM: ${TRAFFICSTARS_BASE_CPM:-}
     TRAFFICSTARS_MAX_CPM: ${TRAFFICSTARS_MAX_CPM:-}
     HOLDOUT_PERCENT: ${HOLDOUT_PERCENT:-0}
+    # Цели по кампаниям: ID:цена регистрации:CAC:потолок CAC через запятую. Пусто = общие TARGET_*
+    CAMPAIGN_TARGETS: ${CAMPAIGN_TARGETS:-}
   volumes: [n8n_data:/home/node/.n8n, ./n8n:/project/n8n:ro, ./scripts:/project/scripts:ro]
 
 services:

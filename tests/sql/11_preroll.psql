@@ -1,0 +1,63 @@
+-- Преролл: статусы регистрации и продажи, без квалификации, видимость визитов по CTR, цели по кампаниям, сигнал x2 CAC без продаж
+\set cfg '{"ts_campaign_ids":"1723313,1723362","campaign_ids":"77","base_cpm":"1.5","mode":"shadow","target_lead":"1.5","target_qual":"2.78","target_cac":"10","max_cac":"20"}'
+SELECT opt.sync_config(:'cfg');
+SELECT t.eq('trafficstars = preroll', (SELECT string_agg(traffic_type, ',' ORDER BY campaign_id) FROM opt.campaign_cfg WHERE network='trafficstars'), 'preroll,preroll');
+SELECT t.eq('youtarget = popunder', (SELECT traffic_type FROM opt.campaign_cfg WHERE campaign_id='77'), 'popunder');
+
+-- ===== статусы
+SELECT t.eq('reg у преролла = регистрация', opt.ingest('P1','ts1723313','5001',now()-interval '1 day','reg','c1',now()), 'ok');
+SELECT t.eq('reg записан как лид, не квалификация', (SELECT string_agg(type, ',' ORDER BY type) FROM opt.event WHERE subid='P1'), 'message');
+SELECT opt.ingest('P2','1855','5001',now()-interval '1 day','registration','c2',now());
+SELECT t.eq('registration через номер Binom тоже лид? нет, кампания 1855 не ts', (SELECT campaign_id FROM opt.click WHERE subid='P2'), 'other');
+SELECT opt.ingest('P3','ts1723313','5001',now()-interval '1 day','Registration','c3',now());
+SELECT t.eq('registration = лид', (SELECT string_agg(type, ',' ORDER BY type) FROM opt.event WHERE subid='P3'), 'message');
+SELECT opt.ingest('P4','ts1723313','5001',now()-interval '1 day','lead','c4',now());
+SELECT t.eq('lead = лид', (SELECT string_agg(type, ',' ORDER BY type) FROM opt.event WHERE subid='P4'), 'message');
+SELECT opt.ingest('P5','ts1723313','5001',now()-interval '1 day','sale','c5',now(), 25);
+SELECT t.eq('sale = регистрация + продажа, без квалификации', (SELECT string_agg(type, ',' ORDER BY type) FROM opt.event WHERE subid='P5'), 'message,sale');
+SELECT t.eq('deposit = продажа', opt.ingest('P6','ts1723313','5001',now()-interval '1 day','deposit','c6',now()), 'ok');
+SELECT t.eq('deposit записан продажей', (SELECT count(*) FROM opt.event WHERE subid='P6' AND type='sale'), 1::bigint);
+SELECT t.eq('rebill игнор', opt.ingest('P7','ts1723313','5001',now()-interval '1 day','rebill','c7',now()), 'ignored');
+SELECT t.eq('незнакомый статус преролла', opt.ingest('P8','ts1723313','5001',now()-interval '1 day','weird','c8',now()), 'unknown_status');
+SELECT opt.ingest('Y1','77','10:20',now()-interval '1 day','registration','y1',now());
+SELECT t.eq('попандер: registration по-прежнему квалификация', (SELECT string_agg(type, ',' ORDER BY type) FROM opt.event WHERE subid='Y1'), 'message,qualified');
+
+-- ===== quality_through без квалификаций
+UPDATE opt.campaign_cfg SET quality_through=NULL WHERE network='trafficstars';
+SELECT opt.mark_events_loaded();
+SELECT t.eq('преролл: закрытый день = вчера', (SELECT quality_through FROM opt.campaign_cfg WHERE campaign_id='ts1723313'), current_date-1);
+
+-- ===== цели по кампаниям
+SELECT opt.sync_config(:'cfg'::jsonb || jsonb_build_object('campaign_targets','1723362:1.2:10:20'));
+SELECT t.eq('цель кампании 1723362 своя', (SELECT target_msg||'/'||target_sale||'/'||max_cac FROM opt.campaign_cfg WHERE campaign_id='ts1723362'), '1.2/10/20');
+SELECT t.eq('цель 1723313 общая', (SELECT target_msg FROM opt.campaign_cfg WHERE campaign_id='ts1723313'), 1.5::float8);
+DO $$ BEGIN PERFORM opt.sync_config('{"ts_campaign_ids":"1723313","campaign_targets":"ts1:abc"}'); PERFORM t.eq('кривой CAMPAIGN_TARGETS = ошибка', true, false); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('кривой CAMPAIGN_TARGETS = ошибка', SQLERRM ~ 'CAMPAIGN_TARGETS', true); END $$;
+SELECT opt.sync_config(:'cfg');
+SELECT t.eq('убрали из CAMPAIGN_TARGETS: вернулась общая цель', (SELECT target_msg FROM opt.campaign_cfg WHERE campaign_id='ts1723362'), 1.5::float8);
+
+-- ===== квалификация не отключает зоны преролла
+SELECT t.eq('qual_cost выключен для преролла', (SELECT count(*) FROM opt.campaign_cfg c, opt.kill_test(c, 0.5, 100, 100, 0, 100, 0, 0) k WHERE c.campaign_id='ts1723313' AND k.rule='qual_cost'), 0::bigint);
+SELECT t.eq('qual_cost есть у попандера', (SELECT count(*) FROM opt.campaign_cfg c, opt.kill_test(c, 0.5, 100, 100, 0, 100, 0, 0) k WHERE c.campaign_id='77' AND k.rule='qual_cost'), 1::bigint);
+SELECT t.eq('калибровка преролла выключена', opt.calibrate('ts1723313'), false);
+
+-- ===== визиты преролла: CTR ~5%
+-- 6 зон по 2000 показов, 100 кликов (CTR 5%); зона 6009: 2000 показов и 0 кликов
+INSERT INTO opt.zone_spend(campaign_id,zone_id,stat_date,impressions,spend)
+SELECT 'ts1723313', z, current_date-1, 2000, 2.012 FROM unnest(ARRAY['6001','6002','6003','6004','6005','6006','6009']) z;
+INSERT INTO opt.zone_visit(campaign_id,zone_id,stat_date,visits,lp_clicks)
+SELECT 'ts1723313', z, current_date-1, CASE WHEN z='6009' THEN 0 ELSE 100 END, 0 FROM unnest(ARRAY['6001','6002','6003','6004','6005','6006','6009']) z;
+SELECT t.eq('преролл: трекер видит клики при CTR 5%', (SELECT seen FROM opt.click_basis('ts1723313')), true);
+SELECT t.eq('преролл: зона без кликов отсеивается как no_visits', (SELECT string_agg(zone_id||':'||rule, ',' ORDER BY zone_id) FROM opt.click_kills('ts1723313')), '6009:no_visits');
+SELECT t.eq('преролл: слепой расход только у зоны без кликов', (SELECT round(blind_spend::numeric,3) FROM opt.click_basis('ts1723313')), 2.012::numeric);
+UPDATE opt.campaign_cfg SET traffic_type='popunder' WHERE campaign_id='ts1723313';
+SELECT t.eq('та же картина по правилам попандера: визитов не видно', (SELECT seen FROM opt.click_basis('ts1723313')), false);
+UPDATE opt.campaign_cfg SET traffic_type='preroll' WHERE campaign_id='ts1723313';
+
+-- ===== x2 CAC без продаж
+INSERT INTO opt.zone_spend(campaign_id,zone_id,stat_date,impressions,spend) VALUES ('ts1723362','7001',current_date-1,25000,25);
+SELECT t.eq('сигнал: кампания и зона > $20 без продаж', opt.sale_cutoff_alert('ts1723362'), 2);
+SELECT t.eq('два сообщения', (SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'nosale%ts1723362%'), 2::bigint);
+SELECT opt.ingest('S1','ts1723362','7001',current_date-1+interval '3 hours','sale','s1',now());
+DELETE FROM opt.outbox WHERE dedupe_key LIKE 'nosale%';
+SELECT t.eq('после продажи сигнала кампании нет, зона 7001 с продажей', opt.sale_cutoff_alert('ts1723362'), 0);
+SELECT t.eq('попандер сигнал не шлёт', opt.sale_cutoff_alert('77'), 0);
