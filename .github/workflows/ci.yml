@@ -9,7 +9,8 @@ permissions: {}
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # ubuntu-latest — это 26.04, где пакета postgresql-16 нет; тестам нужна именно 16 (pg_input_is_valid)
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
