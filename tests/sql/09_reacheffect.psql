@@ -1,11 +1,11 @@
-\set cfg '{"campaign_ids":"77","re_campaign_ids":"77, 500","base_cpm":"1.5","re_base_cpm":"0.2","max_cpm":"3","re_max_cpm":"0.555","target_lead":"0.69","target_qual":"2.78"}'
+\set cfg '{"campaign_ids":"77","re_campaign_ids":"77, 500","base_cpm":"1.5","re_base_cpm":"0.2","max_cpm":"3","re_max_cpm":"0.555","target_lead":"0.69","target_qual":"2.78","mode":"auto"}'
 -- ===== настройки
 SELECT t.eq('обе сети одним вызовом', opt.sync_config(:'cfg'), 3);
 SELECT t.eq('номера не сталкиваются', (SELECT string_agg(campaign_id||'='||network||':'||net_id, ' ' ORDER BY campaign_id) FROM opt.campaign_cfg WHERE network<>'other'), '77=youtarget:77 re500=reacheffect:500 re77=reacheffect:77');
 SELECT t.eq('ставка и потолок у каждой сети свои', (SELECT string_agg(base_cpm||'/'||max_cpm, ' ' ORDER BY campaign_id) FROM opt.campaign_cfg WHERE network<>'other'), '1.5/3 0.2/0.55 0.2/0.55');
 SELECT t.eq('единица ставки в ReachEffect известна сразу', (SELECT coeff_scale FROM opt.campaign_cfg WHERE campaign_id='re500'), 1::float8);
 SELECT opt.set_override('off'); SELECT t.eq('рубильник действует на обе сети', (SELECT count(*) FROM opt.campaign_cfg WHERE override_mode='off'), 3::bigint); SELECT opt.set_override('env');
-SELECT opt.sync_config('{"re_campaign_ids":"re500"}'); SELECT t.eq('только ReachEffect; убранное вышло из управления; re в номере не мешает', (SELECT string_agg(campaign_id, ' ' ORDER BY campaign_id) FROM opt.campaign_cfg WHERE network<>'other' AND managed), 're500');
+SELECT opt.sync_config('{"re_campaign_ids":"re500","mode":"auto"}'); SELECT t.eq('только ReachEffect; убранное вышло из управления; re в номере не мешает', (SELECT string_agg(campaign_id, ' ' ORDER BY campaign_id) FROM opt.campaign_cfg WHERE network<>'other' AND managed), 're500');
 SELECT t.eq('без своей ставки берётся общая', (SELECT base_cpm FROM opt.campaign_cfg WHERE campaign_id='re500'), 1.5::float8);
 DO $$ BEGIN PERFORM opt.sync_config('{}'); PERFORM t.eq('пустой список', 'прошло'::text, 'ошибка'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('пустой список', 'ошибка'::text, 'ошибка'); END $$;
 DO $$ BEGIN PERFORM opt.sync_config('{"re_campaign_ids":"12a"}'); PERFORM t.eq('ошибка называет свою переменную', ''::text, 'x'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('ошибка называет свою переменную', SQLERRM ~ 'REACHEFFECT_CAMPAIGN_IDS', true); END $$;

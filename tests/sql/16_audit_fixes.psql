@@ -1,0 +1,189 @@
+-- 019: режим по умолчанию, сети без записи, watchdog и run_all, порядок блокировок, проверки Remoby, расход за день, цели kd/rm, карточка Kadam
+
+-- ===== режим по умолчанию =====
+SELECT opt.sync_config('{"campaign_ids":"9501"}');
+SELECT t.eq('нет ключа mode: shadow', (SELECT mode FROM opt.campaign_cfg WHERE campaign_id='9501'), 'shadow');
+SELECT opt.sync_config('{"campaign_ids":"9501","mode":""}');
+SELECT t.eq('пустой mode: shadow', (SELECT mode FROM opt.campaign_cfg WHERE campaign_id='9501'), 'shadow');
+SELECT opt.sync_config('{"campaign_ids":"9501","mode":"auto"}');
+SELECT t.eq('явный auto остаётся auto', (SELECT mode FROM opt.campaign_cfg WHERE campaign_id='9501'), 'auto');
+
+-- ===== сети без записи =====
+SELECT t.eq('запись есть в трёх сетях', (SELECT string_agg(n, ' ' ORDER BY n) FROM unnest(ARRAY['youtarget','reacheffect','remoby','trafficstars','kadam','other']) n WHERE opt.net_writable(n)), 'reacheffect remoby youtarget');
+SELECT t.camp('ts9502','auto'); UPDATE opt.campaign_cfg SET network='trafficstars' WHERE campaign_id='ts9502';
+SELECT t.bg('ts9502'), t.zone('ts9502','1:a',10,2.9), t.zone('ts9502','2:a',10,3.2);
+SELECT opt.decide('ts9502');
+SELECT t.eq('TrafficStars в auto: решения есть', (SELECT count(*) FROM opt.decision WHERE campaign_id='ts9502') > 0, true);
+SELECT t.eq('TrafficStars в auto: решения только shadow', (SELECT string_agg(DISTINCT status, ',') FROM opt.decision WHERE campaign_id='ts9502'), 'shadow');
+SELECT t.camp('kd9503','auto'); UPDATE opt.campaign_cfg SET network='kadam' WHERE campaign_id='kd9503';
+SELECT t.bg('kd9503'), t.zone('kd9503','1:a',10,2.9), t.zone('kd9503','2:a',10,3.2);
+SELECT opt.decide('kd9503');
+SELECT t.eq('Kadam в auto: решения есть', (SELECT count(*) FROM opt.decision WHERE campaign_id='kd9503') > 0, true);
+SELECT t.eq('Kadam в auto: решения только shadow', (SELECT string_agg(DISTINCT status, ',') FROM opt.decision WHERE campaign_id='kd9503'), 'shadow');
+SELECT t.eq('в сети без записи в очереди пусто', (SELECT count(*) FROM opt.decision WHERE campaign_id IN ('ts9502','kd9503') AND status='queued'), 0::bigint);
+-- контроль: YouTarget в auto по-прежнему ставит решения в очередь
+SELECT t.camp('9506','auto'); SELECT t.bg('9506'), t.zone('9506','2:a',10,3.2); SELECT opt.decide('9506');
+SELECT t.eq('YouTarget в auto: решения в очереди', (SELECT count(*) FROM opt.decision WHERE campaign_id='9506' AND status='queued') > 0, true);
+-- остановка кампании в сети без записи
+SELECT t.camp('ts9504','auto'); UPDATE opt.campaign_cfg SET network='trafficstars' WHERE campaign_id='ts9504';
+SELECT t.zone('ts9504','1:a',1,25); SELECT opt.daily_run('ts9504');
+SELECT t.eq('остановка TrafficStars: shadow', (SELECT action||':'||rule||':'||status FROM opt.decision WHERE campaign_id='ts9504' AND level='campaign' ORDER BY id DESC LIMIT 1), 'pause:no_leads:shadow');
+SELECT t.eq('сообщение помечено как shadow', (SELECT body LIKE '%[shadow, только запись] %' FROM opt.outbox WHERE dedupe_key='pause:ts9504:'||current_date), true);
+-- здоровая кампания сети без записи: расчёт проходит, отчёт говорит, что решения не выполнятся
+SELECT t.camp('ts9505','auto'); UPDATE opt.campaign_cfg SET network='trafficstars' WHERE campaign_id='ts9505';
+SELECT t.bg('ts9505'), t.zone('ts9505','1:a',10,2.9), t.zone('ts9505','3:a',10,10,15), t.zone('ts9505','4:a',10,10,4,1), t.zone('ts9505','7:a',10,60,87,22), t.zone('ts9505','9:a',10,605,877,218);
+SELECT t.eq('суточный расчёт TrafficStars выполнен', opt.daily_run('ts9505')->>'status', 'done');
+SELECT t.eq('отчёт сети без записи помечен', (SELECT body LIKE '%' || E'\n[только запись: автопилот не меняет настройки этой сети, решения не выполняются]' FROM opt.outbox WHERE dedupe_key='run:ts9505:'||current_date), true);
+-- те же правила в контроле трат и в ставке: проверяем по тексту функции
+SELECT t.eq('pace_guard и ramp знают о сетях без записи', (SELECT bool_and(prosrc ~ 'net_writable\(c.network\)') FROM pg_proc WHERE oid IN ('opt.pace_guard(text)'::regprocedure, 'opt.ramp(text)'::regprocedure)), true);
+-- текст функции ещё не значит, что она работает: обе выполняются в auto, в YouTarget и в сети без записи (ошибка остановила бы файл)
+SELECT t.camp('9703'); UPDATE opt.campaign_cfg SET max_cpm=1.5 WHERE campaign_id='9703';
+SELECT opt.pace_guard('9703'); SELECT opt.ramp('9703');
+SELECT t.camp('ts9704','auto'); UPDATE opt.campaign_cfg SET network='trafficstars', max_cpm=1.5 WHERE campaign_id='ts9704';
+SELECT opt.pace_guard('ts9704'); SELECT opt.ramp('ts9704');
+SELECT t.eq('сеть без записи: в очереди записи пусто', (SELECT count(*) FROM opt.decision WHERE campaign_id='ts9704' AND status='queued'), 0::bigint);
+
+-- ===== watchdog и run_all =====
+SELECT t.eq('watchdog: замок и порядок кампаний', (SELECT prosrc ~ 'pg_advisory_xact_lock\(7301, 1\)' AND prosrc ~ 'ORDER BY x.campaign_id LOOP' FROM pg_proc WHERE oid='opt.watchdog()'::regprocedure), true);
+SELECT t.eq('run_all: тот же замок', (SELECT prosrc ~ 'pg_advisory_xact_lock\(7301, 1\)' FROM pg_proc WHERE oid='opt.run_all()'::regprocedure), true);
+SELECT t.eq('watchdog: enforce_cap внутри блока с обработчиком', (SELECT prosrc LIKE '%' || E'\n    BEGIN\n      PERFORM opt.enforce_cap(c.campaign_id);' || '%' FROM pg_proc WHERE oid='opt.watchdog()'::regprocedure), true);
+-- ошибка в одной кампании не обрывает проверки остальных: enforce_cap кампании 9701 упирается в запрет теста
+SELECT t.camp('9701'); UPDATE opt.campaign_cfg SET base_cpm=2, net_cpm=2, max_cpm=1.5 WHERE campaign_id='9701';
+INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,old_weight,new_weight,status,applied_at) VALUES ('9701','campaign','bid','bid','ramp',1.5,2,'applied',now()-interval '1 day');
+SELECT t.camp('9702'); UPDATE opt.campaign_cfg SET spend_loaded_at=NULL, events_loaded_at=NULL WHERE campaign_id='9702';
+ALTER TABLE opt.decision ADD CONSTRAINT t_block_cap CHECK (NOT (campaign_id='9701' AND rule='cap'));
+SELECT opt.watchdog();  -- ошибка здесь остановила бы файл: ON_ERROR_STOP
+ALTER TABLE opt.decision DROP CONSTRAINT t_block_cap;
+SELECT t.eq('ошибка описана в сообщении', (SELECT count(*) FROM opt.outbox WHERE dedupe_key='pace_error:9701:'||current_date), 1::bigint);
+SELECT t.eq('остальные кампании проверены', (SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'stale:9702:%'), 1::bigint);
+SELECT t.eq('run_all отвечает по каждой кампании', (SELECT count(*) FROM opt.run_all()) > 0, true);
+SELECT t.eq('порядок блокировок в finish_decision', (SELECT position('WHERE campaign_id=d.campaign_id FOR UPDATE' in prosrc) < position('WHERE id=p_id AND status=''sending'' FOR UPDATE' in prosrc) FROM pg_proc WHERE oid='opt.finish_decision(bigint,int[],jsonb)'::regprocedure), true);
+SELECT t.eq('порядок блокировок в rm_finish', (SELECT position('WHERE campaign_id=d.campaign_id FOR UPDATE' in prosrc) < position('WHERE id=p_id AND status=''sending'' FOR UPDATE' in prosrc) FROM pg_proc WHERE oid='opt.rm_finish(bigint,int,jsonb,jsonb)'::regprocedure), true);
+
+-- ===== Remoby: проверки перед записью =====
+\set cfg '{"ts_campaign_ids":"1723313","rm_campaign_ids":"19248528","base_cpm":"1.5","mode":"auto"}'
+SELECT opt.sync_config(:'cfg');
+SELECT opt.load_rm_campaign('rm19248528', '{"items":[{"id":19248528,"status":"active","managed_type":"self_service","pricing_model":"cpm","price":1.2}]}', 'UTC');
+UPDATE opt.campaign_cfg SET max_cpm=1.5, day_limit=50 WHERE campaign_id='rm19248528';
+
+-- закреплённый traffic unit
+INSERT INTO opt.zone_state(campaign_id,zone_id,locked,lock_reason) VALUES ('rm19248528','81000301',true,'manual');
+INSERT INTO opt.decision(campaign_id,unit_id,action,rule,status) VALUES ('rm19248528','81000301','kill','no_leads','queued');
+SELECT t.eq('закреплённый traffic unit не выдаётся', (SELECT count(*) FROM opt.rm_claim(40)), 0::bigint);
+SELECT t.eq('решение по закреплённому устарело', (SELECT status||':'||(api_response->>'why') FROM opt.decision WHERE campaign_id='rm19248528' AND unit_id='81000301'), 'expired:traffic unit закреплён: manual');
+
+-- ставка выше потолка
+INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,old_weight,new_weight,status) VALUES ('rm19248528','campaign','bid','bid','ramp',1.2,2.0,'queued');
+SELECT t.eq('ставка выше потолка не выдаётся', (SELECT count(*) FROM opt.rm_claim(40)), 0::bigint);
+SELECT t.eq('причина: потолок', (SELECT status||':'||(api_response->>'why') FROM opt.decision WHERE campaign_id='rm19248528' AND unit_id='bid'), 'expired:выше потолка MAX_CPM 1.5');
+
+-- остановленная кампания
+UPDATE opt.campaign_cfg SET paused_at=now(), paused_rule='manual' WHERE campaign_id='rm19248528';
+INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,old_weight,new_weight,status) VALUES ('rm19248528','campaign','bid','bid','ramp',1.2,1.4,'queued');
+SELECT count(*) FROM opt.rm_claim(40);
+SELECT t.eq('остановленную кампанию ставку не поднимаем', (SELECT status||':'||(api_response->>'why') FROM opt.decision WHERE campaign_id='rm19248528' AND unit_id='bid' AND new_weight=1.4), 'expired:кампания остановлена');
+UPDATE opt.campaign_cfg SET paused_at=NULL, paused_rule=NULL WHERE campaign_id='rm19248528';
+
+-- снижение безопасно и по-прежнему уходит
+INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,old_weight,new_weight,status) VALUES ('rm19248528','campaign','bid','bid','ramp',1.2,1.0,'queued');
+SELECT t.eq('снижение ставки выдаётся', (SELECT method||' '||path||' '||body::text FROM opt.rm_claim(40)), 'PATCH /campaigns/19248528 {"price": 1}');
+SELECT t.eq('снижение подтверждено', opt.rm_finish((SELECT id FROM opt.decision WHERE campaign_id='rm19248528' AND unit_id='bid' AND status='sending'), 200, '{}', '{"items":[{"id":19248528,"price":1.0,"status":"active"}]}'), 'applied');
+
+-- ставку сменил человек: повтор затёр бы её решение
+INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,old_weight,new_weight,status) VALUES ('rm19248528','campaign','bid','bid','ramp',1.0,1.3,'sending');
+SELECT t.eq('чужая ставка закрывает решение', opt.rm_finish((SELECT id FROM opt.decision WHERE campaign_id='rm19248528' AND unit_id='bid' AND status='sending'), 200, '{}', '{"items":[{"id":19248528,"price":1.7,"status":"active"}]}'), 'expired: ставку сменил человек: в Remoby 1.7');
+SELECT t.eq('решение закрыто, а не в очередь', (SELECT status FROM opt.decision WHERE campaign_id='rm19248528' AND unit_id='bid' AND new_weight=1.3), 'expired');
+SELECT t.eq('ставка кабинета перечитана', (SELECT net_cpm::text||'/'||base_cpm::text FROM opt.campaign_cfg WHERE campaign_id='rm19248528'), '1.7/1.7');
+
+-- ставка в кабинете прежняя: сеть ещё не применила нашу, повторяем
+INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,old_weight,new_weight,status) VALUES ('rm19248528','campaign','bid','bid','ramp',1.7,2.0,'sending');
+SELECT t.eq('прежняя ставка: повтор', left(opt.rm_finish((SELECT id FROM opt.decision WHERE campaign_id='rm19248528' AND unit_id='bid' AND status='sending'), 200, '{}', '{"items":[{"id":19248528,"price":1.7,"status":"active"}]}'), 6), 'retry:');
+SELECT t.eq('решение вернулось в очередь', (SELECT status FROM opt.decision WHERE campaign_id='rm19248528' AND unit_id='bid' AND old_weight=1.7 AND new_weight=2.0), 'queued');
+UPDATE opt.decision SET attempts=1, claimed_at=now()-interval '10 minutes' WHERE campaign_id='rm19248528' AND unit_id='bid' AND status='queued';
+UPDATE opt.campaign_cfg SET net_cpm=2.0 WHERE campaign_id='rm19248528';
+SELECT t.eq('ставка уже в кабинете: без записи', (SELECT count(*) FROM opt.rm_claim(40)), 0::bigint);
+SELECT t.eq('прошлая попытка дошла', (SELECT status||':'||(api_response->>'why') FROM opt.decision WHERE campaign_id='rm19248528' AND unit_id='bid' AND old_weight=1.7 AND new_weight=2.0), 'applied:ставка уже в кабинете');
+
+-- вчерашнее решение
+UPDATE opt.campaign_cfg SET max_cpm=3 WHERE campaign_id='rm19248528';
+INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,old_weight,new_weight,status,created_at) VALUES ('rm19248528','campaign','bid','bid','ramp',2.0,2.2,'queued',now()-interval '1 day');
+SELECT count(*) FROM opt.rm_claim(40);
+SELECT t.eq('вчерашняя ставка не поднимается', (SELECT status||':'||(api_response->>'why') FROM opt.decision WHERE campaign_id='rm19248528' AND unit_id='bid' AND new_weight=2.2), 'expired:решение вчерашнее');
+
+-- остановка и запуск повторяются до успеха, исключение и ставка после трёх ошибок закрываются
+INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,status,attempts) VALUES ('rm19248528','campaign','19248528','pause','cac_ceiling','sending',3);
+SELECT t.eq('остановка после трёх ошибок: повтор', left(opt.rm_finish((SELECT id FROM opt.decision WHERE campaign_id='rm19248528' AND action='pause' AND status='sending'), 500, '{}', '{}'), 6), 'retry:');
+SELECT t.eq('остановка остаётся в очереди', (SELECT status FROM opt.decision WHERE campaign_id='rm19248528' AND action='pause'), 'queued');
+UPDATE opt.decision SET status='applied' WHERE campaign_id='rm19248528' AND action='pause';
+INSERT INTO opt.decision(campaign_id,unit_id,action,rule,status,attempts) VALUES ('rm19248528','81000401','kill','no_leads','sending',3);
+SELECT opt.rm_finish((SELECT id FROM opt.decision WHERE campaign_id='rm19248528' AND unit_id='81000401' AND status='sending'), 500, '{}', '{}');
+SELECT t.eq('исключение после трёх ошибок закрыто', (SELECT status FROM opt.decision WHERE campaign_id='rm19248528' AND unit_id='81000401'), 'failed');
+INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,status,attempts) VALUES ('rm19248528','campaign','bid','bid','ramp','sending',3);
+SELECT opt.rm_finish((SELECT id FROM opt.decision WHERE campaign_id='rm19248528' AND action='bid' AND status='sending'), 500, '{}', '{}');
+SELECT t.eq('ставка после трёх ошибок закрыта', (SELECT status FROM opt.decision WHERE campaign_id='rm19248528' AND action='bid' AND attempts=3), 'failed');
+
+-- неподтверждённый запуск не повторяется дольше суток
+INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,status,attempts,created_at) VALUES ('rm19248528','campaign','19248528','resume','manual','queued',1,now()-interval '2 days');
+SELECT t.eq('старый запуск не выдаётся', (SELECT count(*) FROM opt.rm_claim(40)), 0::bigint);
+SELECT t.eq('старый запуск закрыт', (SELECT status||':'||(api_response->>'why') FROM opt.decision WHERE campaign_id='rm19248528' AND action='resume'), 'expired:запуск не подтверждён за сутки');
+SELECT t.eq('человек предупреждён', (SELECT count(*) FROM opt.outbox WHERE dedupe_key='resume:rm19248528:'||current_date), 1::bigint);
+
+-- ===== расход за день =====
+INSERT INTO opt.campaign_spend(campaign_id,stat_date,spend) VALUES ('rm19248528', current_date-5, 12.5);
+SELECT t.eq('день только с итогом кампании', (SELECT spend FROM opt.v_day_spend WHERE campaign_id='rm19248528' AND stat_date=current_date-5), 12.5::float8);
+INSERT INTO opt.zone_spend(campaign_id,zone_id,stat_date,impressions,spend) VALUES ('rm19248528','1',current_date-6,100,5), ('rm19248528','2',current_date-6,100,5);
+INSERT INTO opt.campaign_spend(campaign_id,stat_date,spend) VALUES ('rm19248528', current_date-6, 15);
+SELECT t.eq('итог не выше двух сумм зон: по итогу', (SELECT spend FROM opt.v_day_spend WHERE campaign_id='rm19248528' AND stat_date=current_date-6), 15::float8);
+UPDATE opt.campaign_spend SET spend=30 WHERE campaign_id='rm19248528' AND stat_date=current_date-6;
+SELECT t.eq('итог вдвое больше зон: по зонам', (SELECT spend FROM opt.v_day_spend WHERE campaign_id='rm19248528' AND stat_date=current_date-6), 10::float8);
+INSERT INTO opt.zone_spend(campaign_id,zone_id,stat_date,impressions,spend) VALUES ('rm19248528','3',current_date-7,0,0);
+INSERT INTO opt.campaign_spend(campaign_id,stat_date,spend) VALUES ('rm19248528', current_date-7, 7);
+SELECT t.eq('зоны с нулевым расходом: по итогу', (SELECT spend FROM opt.v_day_spend WHERE campaign_id='rm19248528' AND stat_date=current_date-7), 7::float8);
+INSERT INTO opt.zone_spend(campaign_id,zone_id,stat_date,impressions,spend) VALUES ('rm19248528','4',current_date-8,100,3);
+SELECT t.eq('итог не загружен: по зонам', (SELECT spend FROM opt.v_day_spend WHERE campaign_id='rm19248528' AND stat_date=current_date-8), 3::float8);
+
+-- ===== цели для Kadam и Remoby =====
+SELECT t.eq('цели по префиксам всех сетей', (SELECT string_agg(campaign_id||':'||lead||':'||cac||':'||mx, ' ' ORDER BY campaign_id) FROM opt.campaign_targets('kd777:0.5:10:20, rm456:1:2:3, ts7:1:2:3, 8:1:2:3, re9:1:2:3')), 'kd777:0.5:10:20 re9:1:2:3 rm456:1:2:3 ts7:1:2:3 ts8:1:2:3');
+DO $$ BEGIN PERFORM opt.campaign_targets('xx1:1:2:3'); PERFORM t.eq('чужой префикс отвергается', ''::text, 'x'); EXCEPTION WHEN raise_exception THEN PERFORM t.eq('чужой префикс отвергается', SQLERRM ~ 'CAMPAIGN_TARGETS', true); END $$;
+SELECT opt.sync_config('{"kd_campaign_ids":"777","campaign_targets":"kd777:0.5:10:20","mode":"shadow"}');
+SELECT t.eq('цель Kadam применена к кампании', (SELECT target_msg::text||'/'||target_sale::text||'/'||max_cac::text FROM opt.campaign_cfg WHERE campaign_id='kd777'), '0.5/10/20');
+
+-- ===== карточка Kadam =====
+UPDATE opt.campaign_cfg SET net_editable=false, net_lock_reason='тест' WHERE campaign_id='kd777';
+SELECT opt.load_kd_campaign('kd777', '{"success":false,"error":{"code":"bad","detail":"x"}}', 'UTC');
+SELECT t.eq('тело ошибки не открывает кампанию', (SELECT net_editable::text||':'||coalesce(net_lock_reason,'-') FROM opt.campaign_cfg WHERE campaign_id='kd777'), 'false:тест');
+SELECT opt.load_kd_campaign('kd777', '{"unexpected":1}', 'UTC');
+SELECT t.eq('чужой объект не открывает кампанию', (SELECT net_editable::text||':'||coalesce(net_lock_reason,'-') FROM opt.campaign_cfg WHERE campaign_id='kd777'), 'false:тест');
+SELECT opt.load_kd_campaign('kd777', '{"data":{"status":10,"bids":[{"bid":"0.1"}],"cpType":"2","dayMoneyLimit":"50"}}', 'UTC');
+SELECT t.eq('карточка открывает кампанию', (SELECT net_editable::text||':'||coalesce(net_lock_reason,'-') FROM opt.campaign_cfg WHERE campaign_id='kd777'), 'true:-');
+
+-- ===== «Загрузка завершена» в воркфлоу 27, 28 и 26: тот же запрос =====
+-- Непрочитанная карточка не оставляет расход «не загруженным»: 29.12.2026 таймауты Kadam по одной кампании останавливали сбор
+UPDATE opt.campaign_cfg SET net_editable=false, net_lock_reason='тест', spend_loaded_at=NULL WHERE campaign_id='kd777';
+PREPARE kd_finish(text, boolean, jsonb, text, text) AS
+SELECT CASE WHEN $2::boolean THEN opt.load_kd_campaign($1, $3::jsonb, $4) END,
+       CASE WHEN $2::boolean THEN NULL ELSE opt.notify('warn', 'kdcard:' || $1 || ':' || current_date,
+         format('Kadam, кампания %s: карточка не прочитана после трёх попыток (%s). Расход записан, ставка и статус кампании не обновлены.', $1, $5)) END,
+       opt.mark_spend_loaded($1);
+EXECUTE kd_finish('kd777', false, '{}'::jsonb, 'UTC', 'timeout of 20000ms exceeded');
+SELECT t.eq('непрочитанная карточка: расход отмечен', (SELECT spend_loaded_at IS NOT NULL FROM opt.campaign_cfg WHERE campaign_id='kd777'), true);
+SELECT t.eq('непрочитанная карточка: кампания не открыта', (SELECT net_editable::text||':'||net_lock_reason FROM opt.campaign_cfg WHERE campaign_id='kd777'), 'false:тест');
+SELECT t.eq('непрочитанная карточка: предупреждение с причиной', (SELECT body LIKE '%timeout of 20000ms exceeded%' FROM opt.outbox WHERE dedupe_key='kdcard:kd777:'||current_date), true);
+EXECUTE kd_finish('kd777', false, '{}'::jsonb, 'UTC', 'timeout of 20000ms exceeded');
+SELECT t.eq('предупреждение один раз в день', (SELECT count(*) FROM opt.outbox WHERE dedupe_key='kdcard:kd777:'||current_date), 1::bigint);
+EXECUTE kd_finish('kd777', true, '{"data":{"status":10,"bids":[{"bid":"0.1"}]}}'::jsonb, 'UTC', '');
+SELECT t.eq('прочитанная карточка: кампания загружена', (SELECT net_editable::text||':'||coalesce(net_lock_reason,'-') FROM opt.campaign_cfg WHERE campaign_id='kd777'), 'true:-');
+PREPARE rm_finish_q(text, boolean, jsonb, text, text) AS
+SELECT CASE WHEN $2::boolean THEN opt.load_rm_campaign($1, $3::jsonb, $4) END,
+       CASE WHEN $2::boolean THEN NULL ELSE opt.notify('warn', 'rmcard:' || $1 || ':' || current_date,
+         format('Remoby, кампания %s: карточка не прочитана после трёх попыток (%s). Расход записан, ставка и статус кампании не обновлены.', $1, $5)) END,
+       opt.mark_spend_loaded($1);
+EXECUTE rm_finish_q('rm19248528', false, '{}'::jsonb, 'UTC', 'HTTP 503');
+SELECT t.eq('Remoby: расход отмечен, предупреждение записано', (SELECT spend_loaded_at IS NOT NULL FROM opt.campaign_cfg WHERE campaign_id='rm19248528')::text||':'||(SELECT count(*) FROM opt.outbox WHERE dedupe_key='rmcard:rm19248528:'||current_date), 'true:1');
+PREPARE ts_finish_q(text, boolean, jsonb, text) AS
+SELECT CASE WHEN $2::boolean THEN opt.load_ts_campaign($1, $3::jsonb) END,
+       CASE WHEN $2::boolean THEN NULL ELSE opt.notify('warn', 'tscard:' || $1 || ':' || current_date,
+         format('TrafficStars, кампания %s: карточка не прочитана после трёх попыток (%s). Расход записан, ставка и статус кампании не обновлены.', $1, $4)) END,
+       opt.mark_spend_loaded($1);
+EXECUTE ts_finish_q('ts1723313', false, '{}'::jsonb, 'HTTP 503');
+SELECT t.eq('TrafficStars: расход отмечен, предупреждение записано', (SELECT spend_loaded_at IS NOT NULL FROM opt.campaign_cfg WHERE campaign_id='ts1723313')::text||':'||(SELECT count(*) FROM opt.outbox WHERE dedupe_key='tscard:ts1723313:'||current_date), 'true:1');
