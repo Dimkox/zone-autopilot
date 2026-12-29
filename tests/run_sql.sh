@@ -2,7 +2,8 @@
 # Каждый файл проверяется на чистой базе. Подключение берётся из PG*-переменных.
 set -eu
 cd "$(dirname "$0")/.."; fail=0; total=0
-for f in tests/sql/[0-9][1-9]_*.psql; do
+for f in tests/sql/[0-9][0-9]_*.psql; do
+  [ "$(basename "$f")" = "00_helpers.psql" ] && continue
   db=opt_test_$$
   psql -qAtX -d postgres -c "CREATE DATABASE $db"
   PGDATABASE=$db sh db/migrate.sh >/dev/null
