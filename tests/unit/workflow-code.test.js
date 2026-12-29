@@ -12,36 +12,46 @@ const node = (wf, id) => {
 };
 
 // Запускает jsCode узла. http — последовательность ответов: значение, {status, body} или Error.
-async function run(jsCode, { items, env = {}, nodes = {}, http = [] }) {
+// clock — поддельные часы для проверки лимита времени узла: каждый сетевой запрос длится clock.httpMs, паузы тоже идут вперёд
+const START = 1700000000000;
+async function run(jsCode, { items, env = {}, nodes = {}, http = [], clock = null }) {
   const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
   const fn = new AsyncFunction('$input', '$env', '$', 'setTimeout', jsCode);
   const waits = [];
   const calls = [];
+  const realNow = Date.now;
+  if (clock) { clock.t = START; Date.now = () => clock.t; }
   const client = {
     helpers: {
       httpRequest: async opts => {
         calls.push(opts);
-        const next = http.shift();
+        let next = http.shift();
+        if (next && typeof next === 'object' && 'resp' in next && 'ms' in next) { clock.t += next.ms; next = next.resp; }
+        else if (clock) clock.t += clock.httpMs || 0;
         if (next === undefined) throw new Error('лишний запрос: ' + opts.url);
         if (next instanceof Error) throw next;
         return next;
       },
     },
   };
-  const out = await fn.call(
-    client,
-    { all: () => items, first: () => items[0] },
-    env,
-    name => {
-      const known = nodes[name] || items;
-      return { all: () => known, first: () => known[0], item: { json: items[0].json } };
-    },
-    (fn2, ms) => {
-      waits.push(ms);
-      return setTimeout(fn2, 0);
-    }
-  );
-  return { out, calls, waits };
+  let out;
+  try {
+    out = await fn.call(
+      client,
+      { all: () => items, first: () => items[0] },
+      env,
+      name => {
+        const known = nodes[name] || items;
+        return { all: () => known, first: () => known[0], item: { json: items[0].json } };
+      },
+      (fn2, ms) => {
+        waits.push(ms);
+        if (clock) clock.t += ms;
+        return setTimeout(fn2, 0);
+      }
+    );
+  } finally { Date.now = realNow; }
+  return { out, calls, waits, elapsed: clock ? clock.t - START : 0 };
 }
 const ok = body => ({ statusCode: 200, body });
 const camps = [{ json: { campaign_id: 'kd985197', net_id: '985197' } }, { json: { campaign_id: 'kd777', net_id: '777' } }];
@@ -105,6 +115,55 @@ test('Kadam: ответ без JSON или с ошибкой останавли�
   await assert.rejects(run(sitesCode(), sitesCtx([ok({ success: false, msg: ['bad'] })])), /Kadam stats\/sites 985197 2026-12-28.*bad/);
   await assert.rejects(run(sitesCode(), sitesCtx([{ statusCode: 403, body: { error: 'no' } }])), /HTTP 403/);
   await assert.rejects(run(sitesCode(), sitesCtx([ok({ success: true, data: { rows: 'oops' } })])), /rows не массив/);
+});
+
+// ===== лимит времени узла Code: n8n останавливает узел через 300 секунд =====
+const five = ['1', '2', '3', '4', '5'].map(n => ({ json: { campaign_id: 'x' + n, net_id: n } }));
+const dead = () => Object.assign(new Error('timeout of 20000ms exceeded'), { code: 'ECONNABORTED' });
+
+test('карточка кампании: сеть не отвечает — узел кончается раньше 300 секунд и на каждую кампанию остаётся элемент', async () => {
+  for (const [file, id, ctx] of [
+    ['27-collect-kadam.json', 'kd-card', { env: { KADAM_API_KEY: 'k' } }],
+    ['28-collect-remoby.json', 'rm-card', { env: { REMOBY_API_KEY: 'k' } }],
+    ['26-collect-trafficstars.json', 'ts-card-http', { env: {}, nodes: { 'Актуальный токен': [{ json: { access_token: 'at' } }] } }],
+  ]) {
+    const r = await run(node(workflow(file), id).parameters.jsCode, { items: five, http: Array.from({ length: 15 }, dead), clock: { httpMs: 20000 }, ...ctx });
+    assert.equal(r.out.length, 5, file + ': элемент на каждую кампанию');
+    assert.ok(r.out.every(x => x.json.ok === false && x.json.body === null), file);
+    // три кампании по три попытки, у четвёртой время вышло на второй, пятая не начиналась
+    assert.deepEqual([r.out[0].json.why, r.out[3].json.why, r.out[4].json.why].map(w => w.split(':')[0]), ['3 попытки', '2 попытки', 'время узла вышло'], file);
+    assert.match(r.out[0].json.why, /3 попытки: timeout of 20000ms exceeded$/);
+    assert.equal(r.calls.length, 11, file + ': запросы после конца времени не отправляются');
+    assert.ok(r.elapsed >= 230000 && r.elapsed < 270000, file + ': прошло ' + r.elapsed + ' мс');
+  }
+});
+
+test('карточка кампании: когда сеть отвечает, бюджет времени не мешает', async () => {
+  const r = await run(node(workflow('27-collect-kadam.json'), 'kd-card').parameters.jsCode, { items: five, env: { KADAM_API_KEY: 'k' }, http: Array.from({ length: 5 }, () => ok({ data: { status: 10 } })), clock: { httpMs: 400 } });
+  assert.ok(r.out.every(x => x.json.ok && x.json.why === ''));
+});
+
+const days = n => Array.from({ length: n }, (_, i) => ({ json: { campaign_id: 'kd985197', net_id: '985197', day: '2026-12-' + String(25 + i) } }));
+const fine = () => ok({ success: true, data: { rows: [], isHasNextPage: false } });
+
+test('расход Kadam: медленная сеть — узел падает своей ошибкой раньше 300 секунд', async () => {
+  // отчёт читается, но по 25 секунд: одиннадцатый день начинается, когда бюджет времени вышел
+  const clock = { httpMs: 25000 };
+  await assert.rejects(run(sitesCode(), { ...sitesCtx(Array.from({ length: 12 }, fine)), items: days(11), clock }), /Kadam stats\/sites: время узла вышло/);
+  assert.ok(clock.t - START >= 250000 && clock.t - START < 270000, 'прошло ' + (clock.t - START) + ' мс');
+  // семь дней читаются медленно, на восьмом сеть падает: попытка оборвалась уже после конца времени, третьей нет
+  const clock2 = { httpMs: 25000 };
+  const r2 = await run(sitesCode(), { ...sitesCtx([...Array.from({ length: 7 }, fine), { ms: 30000, resp: new Error('ECONNRESET') }, { ms: 30000, resp: new Error('ECONNRESET') }]), items: days(8), clock: clock2 }).catch(e => e);
+  assert.match(String(r2 && r2.message), /ECONNRESET/);
+  assert.equal(clock2.t - START, 238700, 'прошло ' + (clock2.t - START) + ' мс');
+});
+
+test('расход Remoby: медленная сеть — узел падает своей ошибкой раньше 300 секунд', async () => {
+  const code = node(workflow('28-collect-remoby.json'), 'rm-sites').parameters.jsCode;
+  // по 26 секунд на отчёт (и на список traffic unit): девятый день начинается, когда бюджет времени вышел
+  const clock = { httpMs: 26000 };
+  await assert.rejects(run(code, { items: days(9), env: { REMOBY_API_KEY: 'k' }, http: Array.from({ length: 12 }, () => ok({ rows: [] })), clock }), /Remoby stats: время узла вышло/);
+  assert.ok(clock.t - START >= 230000 && clock.t - START < 270000, 'прошло ' + (clock.t - START) + ' мс');
 });
 
 // ===== Binom: журнал конверсий =====
