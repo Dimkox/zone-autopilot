@@ -232,6 +232,7 @@
           "name": "Optimizer DB"
         }
       },
+      "executeOnce": true,
       "parameters": {
         "operation": "executeQuery",
         "query": "SELECT campaign_id, net_id FROM opt.campaign_cfg WHERE network='remoby' AND mode <> 'off' ORDER BY 1"
@@ -284,8 +285,8 @@
       ],
       "parameters": {
         "width": 560,
-        "height": 170,
-        "content": "## Сбор Remoby (только чтение)\nКлюч: REMOBY_API_KEY (Bearer). Пустой ключ = сбор выключен.\nПроверка ключа: GET /v1/advertiser/balance.\nРасход по зонам: POST /v1/advertiser/stats, group_by traffic_unit_id + placement_id, зона = traffic_unit_id.\nИсключённые traffic unit: GET /v1/campaigns/{id}/traffic_units (только отметка).\nКарточка: GET /v1/campaigns?id={id}, до трёх попыток; непрочитанная карточка не мешает отметить расход загруженным (сообщение warn раз в день).\nЗапись в Remoby делает отдельный воркфлоу «46 Применение: Remoby», только в режиме auto."
+        "height": 190,
+        "content": "## Сбор Remoby (только чтение)\nКлюч: REMOBY_API_KEY (Bearer). Пустой ключ = сбор выключен.\nПроверка ключа: GET /v1/advertiser/balance.\nРасход по зонам: POST /v1/advertiser/stats, group_by traffic_unit_id + placement_id, зона = traffic_unit_id.\nИсключённые traffic unit: GET /v1/campaigns/{id}/traffic_units (только отметка).\nКарточка: GET /v1/campaigns?id={id}, до трёх попыток; непрочитанная карточка не мешает отметить расход загруженным (сообщение warn раз в день).\nСписок кампаний читается один раз за запуск (executeOnce): узел Postgres повторяет запрос на каждый входной элемент.\nЗапись в Remoby делает отдельный воркфлоу «46 Применение: Remoby», только в режиме auto."
       }
     }
   ],

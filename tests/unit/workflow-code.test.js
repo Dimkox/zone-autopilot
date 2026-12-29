@@ -335,6 +335,55 @@ test('26: запрос флагов — GET /v2/banners кампании с то
   assert.deepEqual(JSON.parse(b), r.out[0].json);
 });
 
+// ===== 26, 27, 28: список кампаний читается один раз за запуск =====
+// Узел Postgres выполняет запрос на каждый входной элемент. Вход узла «Кампании» — строки узла «Записать расход»
+// (строка на кампанию и день), поэтому без executeOnce запрос кампаний повторяется столько же раз и карточки
+// читаются по числу этих строк: 29.12.2026 Kadam сделал 620 запросов карточек вместо пяти. executeOnce оставляет
+// узлу первый элемент входа (n8n-core, handleExecuteOnce).
+const POSTGRES = 'n8n-nodes-base.postgres';
+const COLLECTORS = ['26-collect-trafficstars.json', '27-collect-kadam.json', '28-collect-remoby.json'];
+const ITEM_EXPRESSION = /\$json|\$input|\$items|\$node|\$\[|\$\([^)]*\)\.item/;
+// выражение, которое не читает элемент входа
+const itemFree = n => !ITEM_EXPRESSION.test(JSON.stringify(n.parameters));
+// узлы, чей выход идёт в узел name
+const sources = (wf, name) => Object.entries(wf.connections)
+  .filter(([, v]) => JSON.stringify(v.main).includes(`"${name}"`)).map(([from]) => wf.nodes.find(n => n.name === from));
+const ONE_ROW_SOURCE = ['n8n-nodes-base.scheduleTrigger', 'n8n-nodes-base.manualTrigger', 'n8n-nodes-base.if'];
+const ONE_ITEM_CODE = [['26-collect-trafficstars.json', 'ts-token-ready'], ['27-collect-kadam.json', 'kd-prof'], ['28-collect-remoby.json', 'rm-prof']];
+
+test('26, 27, 28: список кампаний читается один раз за запуск (executeOnce)', () => {
+  const lists = [['26-collect-trafficstars.json', ['ts-camps', 'ts-fl-camps']], ['27-collect-kadam.json', ['kd-camps']], ['28-collect-remoby.json', ['rm-camps']]];
+  for (const [file, ids] of lists) {
+    for (const id of ids) {
+      const n = node(workflow(file), id);
+      assert.equal(n.executeOnce, true, file + ' ' + n.name);
+      assert.match(n.parameters.query, /FROM opt\.campaign_cfg WHERE network='\w+' AND mode <> 'off' ORDER BY 1$/, file + ' ' + n.name);
+      assert.ok(itemFree(n), file + ' ' + n.name + ': запрос не зависит от элемента входа');
+    }
+  }
+});
+
+test('26, 27, 28: запрос Postgres без элемента входа не стоит после узла с несколькими строками', () => {
+  for (const file of COLLECTORS) {
+    const wf = workflow(file);
+    for (const n of wf.nodes.filter(n => n.type === POSTGRES && n.executeOnce !== true && itemFree(n))) {
+      for (const s of sources(wf, n.name)) {
+        // «Настройки из .env» возвращает одну строку; узлы ONE_ITEM_CODE проверены тестом ниже
+        const one = ONE_ROW_SOURCE.includes(s.type) || s.name === 'Настройки из .env' || ONE_ITEM_CODE.some(([f, id]) => f === file && id === s.id);
+        assert.ok(one, `${file} «${n.name}»: запрос повторяется на каждую строку узла «${s.name}» — нужен executeOnce`);
+      }
+    }
+  }
+});
+
+test('26, 27, 28: узлы токена и профиля отдают один элемент, сколько бы строк ни пришло', async () => {
+  const items = [{ json: { access_token: 'a1', data: { id: 7, timezone: 3 }, balance: 12.5 } }, { json: {} }, { json: {} }];
+  for (const [file, id] of ONE_ITEM_CODE) {
+    const r = await run(node(workflow(file), id).parameters.jsCode, { items });
+    assert.equal(r.out.length, 1, file + ' ' + id);
+  }
+});
+
 // ===== Настройки исполнений =====
 test('у всех воркфлоу есть обработчик ошибок и предел времени', () => {
   const dir = require('path').join(__dirname, '..', '..', 'n8n', 'workflows');

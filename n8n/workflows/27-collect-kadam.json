@@ -232,6 +232,7 @@
           "name": "Optimizer DB"
         }
       },
+      "executeOnce": true,
       "parameters": {
         "operation": "executeQuery",
         "query": "SELECT campaign_id, net_id FROM opt.campaign_cfg WHERE network='kadam' AND mode <> 'off' ORDER BY 1"
@@ -284,8 +285,8 @@
       ],
       "parameters": {
         "width": 560,
-        "height": 170,
-        "content": "## Сбор Kadam (только чтение)\nКлюч: KADAM_API_KEY (Bearer).\nЧитает профиль (GET /me, часовой пояс), расход по площадкам (POST /stats/sites, macrosId = site_id, поле spending) и карточку кампании (GET /campaigns/{id}).\nКарточка: до трёх попыток; непрочитанная карточка не мешает отметить расход загруженным (сообщение warn раз в день).\nЗаписи в Kadam (ставки, паузы, чёрные списки) здесь нет."
+        "height": 190,
+        "content": "## Сбор Kadam (только чтение)\nКлюч: KADAM_API_KEY (Bearer).\nЧитает профиль (GET /me, часовой пояс), расход по площадкам (POST /stats/sites, macrosId = site_id, поле spending) и карточку кампании (GET /campaigns/{id}).\nКарточка: до трёх попыток; непрочитанная карточка не мешает отметить расход загруженным (сообщение warn раз в день).\nСписок кампаний читается один раз за запуск (executeOnce): узел Postgres повторяет запрос на каждый входной элемент.\nЗаписи в Kadam (ставки, паузы, чёрные списки) здесь нет."
       }
     }
   ],
