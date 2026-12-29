@@ -7,11 +7,16 @@ const msk = n => new Date(Date.now() + 3 * 36e5 - n * 864e5).toISOString().slice
 const ids = (s, cut) => (s || '').split(',').map(x => x.trim().replace(cut || '', '')).filter(Boolean);
 const NEED = ['account.read', 'stats.read', 'campaigns.read', 'campaigns.toggle', 'creatives.read', 'tracking.read', 'tracking.write'];
 (async () => {
-  const YT = ids(E.YOUTARGET_CAMPAIGN_IDS), RE = ids(E.REACHEFFECT_CAMPAIGN_IDS, /^re/), TS = ids(E.TRAFFICSTARS_CAMPAIGN_IDS, /^ts/);
-  if (!YT.length && !RE.length && !TS.length) say('НЕТ', 'нет ни одной кампании: заполните YOUTARGET_CAMPAIGN_IDS, REACHEFFECT_CAMPAIGN_IDS или TRAFFICSTARS_CAMPAIGN_IDS');
+  const YT = ids(E.YOUTARGET_CAMPAIGN_IDS), RE = ids(E.REACHEFFECT_CAMPAIGN_IDS, /^re/), TS = ids(E.TRAFFICSTARS_CAMPAIGN_IDS, /^ts/), KD = ids(E.KADAM_CAMPAIGN_IDS, /^kd/);
+  if (!YT.length && !RE.length && !TS.length && !KD.length) say('НЕТ', 'нет ни одной кампании: заполните YOUTARGET_CAMPAIGN_IDS, REACHEFFECT_CAMPAIGN_IDS, TRAFFICSTARS_CAMPAIGN_IDS или KADAM_CAMPAIGN_IDS');
   if (E.YOUTARGET_API_TOKEN && !YT.length) say('!', 'YouTarget: ключ есть, а YOUTARGET_CAMPAIGN_IDS пуст. Эта сеть не управляется');
   if (E.REACHEFFECT_API_KEY && !RE.length) say('!', 'ReachEffect: ключ есть, а REACHEFFECT_CAMPAIGN_IDS пуст. Эта сеть не управляется');
   if (E.TRAFFICSTARS_REFRESH_TOKEN && !TS.length) say('!', 'TrafficStars: токен есть, а TRAFFICSTARS_CAMPAIGN_IDS пуст. Эта сеть не собирается');
+  if (E.KADAM_API_KEY && !KD.length) say('!', 'Kadam: ключ есть, а KADAM_CAMPAIGN_IDS пуст. Эта сеть не собирается');
+  if (KD.length) {
+    if (!E.KADAM_API_KEY) say('НЕТ', 'Kadam: заданы KADAM_CAMPAIGN_IDS, но KADAM_API_KEY пуст');
+    else say('ок', `Kadam: ключ задан, кампаний ${KD.length} (${KD.join(', ')}), режим только чтение`);
+  }
   if (TS.length) {
     if (!E.TRAFFICSTARS_REFRESH_TOKEN) say('НЕТ', 'TrafficStars: заданы TRAFFICSTARS_CAMPAIGN_IDS, но TRAFFICSTARS_REFRESH_TOKEN пуст');
     else say('ок', `TrafficStars: токен задан, кампаний ${TS.length} (${TS.join(', ')}), режим только чтение (ротация refresh_token в БД)`);
@@ -54,6 +59,29 @@ const NEED = ['account.read', 'stats.read', 'campaigns.read', 'campaigns.toggle'
       else { const r = b[0] / base; if (!(r >= 0.2 && r <= 5)) say('НЕТ', `кампания ${id}: ставка ${b[0]} не похожа на REACHEFFECT_BASE_CPM=${base}. Впишите в .env ставку в долларах`); }
       const d = c.b.use_daily_budget ? +c.b.daily_budget : 0; if (!(d > 0)) say('!', `кампания ${id}: дневного бюджета нет. Поставьте его в кабинете: резкий расход ограничивает только он`);
       if (top) { if (!(+top >= Math.max(...b, 0))) say('НЕТ', `кампания ${id}: REACHEFFECT_MAX_CPM=${top} ниже нынешней ставки ${b}. Поднимите потолок или оставьте его пустым`); else if (d > 0) say('ок', `ставку поднимаю сам до ${top}, дневной бюджет ${d}`); }
+    }
+  });
+  if (KD.length && E.KADAM_API_KEY) await safe('Kadam', async () => {
+    const kb = (E.KADAM_API_URL || 'https://partners.kadam.net/api/v1').replace(/\/+$/, '');
+    const kh = { headers: { Authorization: `Bearer ${E.KADAM_API_KEY}`, Accept: 'application/json' } };
+    const me = await call(`${kb}/me`, kh);
+    if (me.s === 401 || me.s === 403) return say('НЕТ', `Kadam: ключ не принят (${me.s})`);
+    if (me.s !== 200) return say('НЕТ', `Kadam: проверка ключа, ответ ${me.s}`);
+    const acc = me.b?.data || {};
+    say('ок', `Kadam: ключ принят, аккаунт ${acc.id}, баланс ${acc.balance} ${String(acc.currency || '').toUpperCase()}, часовой пояс UTC${Number(acc.timezone) >= 0 ? '+' : ''}${acc.timezone ?? 0}`);
+    for (const id of KD) {
+      const c = await call(`${kb}/campaigns/${id}`, kh);
+      if (c.s !== 200) { say('НЕТ', `Kadam: кампания ${id}, ответ ${c.s}. Проверьте номер`); continue; }
+      const d = c.b?.data || {};
+      const pm = { 0: 'CPC', 2: 'CPM', 4: 'CPA Target' }[d.cpType] || d.cpType;
+      const bids = Array.isArray(d.bids) ? d.bids.map(x => x.bid).join('/') : '—';
+      say('ок', `Kadam: кампания ${id} «${d.name}», оплата ${pm}, ставка ${bids}, статус ${d.status === 10 ? 'активна' : d.status}, дневной лимит ${d.dayMoneyLimit ?? '—'}`);
+      if (d.url && !/wowbox\.space/.test(d.url)) say('!', `Kadam: кампания ${id} ведёт не на wowbox.space`);
+    }
+    if ((E.TRACKER || '').trim().toLowerCase() === 'binom') {
+      const map = String(E.BINOM_CAMPAIGN_MAP || '');
+      const miss = KD.filter(id => !new RegExp('\\d+:kd' + id + '(,|$)').test(map.replace(/\s/g, '')));
+      if (miss.length) say('!', `Kadam: добавьте в BINOM_CAMPAIGN_MAP пары binom_id:kd<ID> для кампаний ${miss.join(', ')}. Без них визиты Kadam группируются по общему BINOM_ZONE_TOKEN`);
     }
   });
   const tracker = (E.TRACKER || 'keitaro').trim().toLowerCase();

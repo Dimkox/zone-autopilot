@@ -1,0 +1,458 @@
+{
+  "id": "zaCollectKd00001",
+  "name": "27 Сбор: Kadam",
+  "active": true,
+  "nodes": [
+    {
+      "id": "kd-sched",
+      "name": "Каждый час :37",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "triggerAtMinute": 37
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kd-manual",
+      "name": "Запустить сейчас",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        180
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "kd-sync",
+      "name": "Настройки из .env",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        240,
+        80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.sync_config($1::jsonb) AS campaigns",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify({campaign_ids: $env.YOUTARGET_CAMPAIGN_IDS, re_campaign_ids: $env.REACHEFFECT_CAMPAIGN_IDS, ts_campaign_ids: $env.TRAFFICSTARS_CAMPAIGN_IDS, kd_campaign_ids: $env.KADAM_CAMPAIGN_IDS, mode: $env.OPTIMIZER_MODE, target_lead: $env.TARGET_LEAD, target_qual: $env.TARGET_QUAL, target_cac: $env.TARGET_CAC, max_cac: $env.MAX_CAC, base_cpm: $env.BASE_CPM, max_cpm: $env.MAX_CPM, re_base_cpm: $env.REACHEFFECT_BASE_CPM, re_max_cpm: $env.REACHEFFECT_MAX_CPM, ts_base_cpm: $env.TRAFFICSTARS_BASE_CPM, ts_max_cpm: $env.TRAFFICSTARS_MAX_CPM, kd_base_cpm: $env.KADAM_BASE_CPM, kd_max_cpm: $env.KADAM_MAX_CPM, holdout_percent: $env.HOLDOUT_PERCENT, campaign_targets: $env.CAMPAIGN_TARGETS})] }}"
+        }
+      }
+    },
+    {
+      "id": "kd-check",
+      "name": "Есть кампании KD",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        460,
+        80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT count(*)::int AS cnt FROM opt.campaign_cfg WHERE network='kadam' AND mode <> 'off'"
+      }
+    },
+    {
+      "id": "kd-if",
+      "name": "Сеть включена",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        680,
+        80
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "version": 2,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c-cnt",
+              "leftValue": "={{ Number($json.cnt || 0) }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            },
+            {
+              "id": "c-key",
+              "leftValue": "={{ ($env.KADAM_API_KEY || '').trim() }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "kd-me",
+      "name": "Профиль Kadam",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        900,
+        80
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($env.KADAM_API_URL || 'https://partners.kadam.net/api/v1').replace(/\\/+$/, '') }}/me",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + ($env.KADAM_API_KEY || '').trim() }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 20000
+        }
+      }
+    },
+    {
+      "id": "kd-prof",
+      "name": "Профиль аккаунта",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1120,
+        80
+      ],
+      "parameters": {
+        "jsCode": "// GET /me: часовой пояс аккаунта (смещение от UTC). Сутки отчёта Kadam считаются по нему.\nconst j = $input.first().json || {};\nconst d = j.data || j;\nconst off = Number(d.timezone ?? 0);\nconst name = !Number.isFinite(off) || off === 0 ? 'UTC' : 'Etc/GMT' + (off > 0 ? '-' : '+') + Math.abs(off);\nreturn [{ json: { tz_offset: Number.isFinite(off) ? off : 0, tz_name: name, account_id: d.id ?? null } }];"
+      }
+    },
+    {
+      "id": "kd-days",
+      "name": "Кампании и дни",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1340,
+        80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT campaign_id, net_id, day FROM opt.kd_days()"
+      }
+    },
+    {
+      "id": "kd-sites",
+      "name": "Расход по площадкам",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1560,
+        80
+      ],
+      "parameters": {
+        "jsCode": "// Только чтение: POST /stats/sites = отчёт по площадкам (macrosId = site_id). Все страницы склеиваются в один ответ.\nconst base = ($env.KADAM_API_URL || 'https://partners.kadam.net/api/v1').replace(/\\/+$/, '');\nconst key = ($env.KADAM_API_KEY || '').trim();\nconst off = Number($('Профиль аккаунта').first().json.tz_offset ?? 0);\nconst out = [];\nfor (const it of $input.all()) {\n  const { campaign_id, net_id, day } = it.json;\n  const rows = [];\n  let page = 1, more = true;\n  while (more && page <= 100) {\n    const resp = await this.helpers.httpRequest({\n      method: 'POST', url: base + '/stats/sites',\n      headers: { Authorization: 'Bearer ' + key, Accept: 'application/json', 'Content-Type': 'application/json' },\n      body: { page, perPage: 500, filters: { campaignIds: [Number(net_id)], dateFrom: day, dateTo: day, timezone: off } },\n      json: true, timeout: 30000,\n    });\n    if (resp && resp.success === false) throw new Error('Kadam stats/sites ' + net_id + ' ' + day + ': ' + JSON.stringify(resp.msg || resp).slice(0, 200));\n    const data = (resp && resp.data) || {};\n    for (const r of (data.rows || [])) rows.push(r);\n    more = Boolean(data.isHasNextPage);\n    page++;\n  }\n  out.push({ json: { campaign_id, day, body: { data: { rows, isHasNextPage: more } } } });\n}\nreturn out;"
+      }
+    },
+    {
+      "id": "kd-save",
+      "name": "Записать расход",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1780,
+        80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.load_kd_spend($1, $2::date, $3::jsonb) AS sites",
+        "options": {
+          "queryReplacement": "={{ [$json.campaign_id, $json.day, JSON.stringify($json.body ?? {})] }}"
+        }
+      }
+    },
+    {
+      "id": "kd-camps",
+      "name": "Кампании",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2000,
+        80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT campaign_id, net_id FROM opt.campaign_cfg WHERE network='kadam' AND mode <> 'off' ORDER BY 1"
+      }
+    },
+    {
+      "id": "kd-card",
+      "name": "Карточка кампании",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2220,
+        80
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ ($env.KADAM_API_URL || 'https://partners.kadam.net/api/v1').replace(/\\/+$/, '') }}/campaigns/{{ $json.net_id }}",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "={{ 'Bearer ' + ($env.KADAM_API_KEY || '').trim() }}"
+            },
+            {
+              "name": "Accept",
+              "value": "application/json"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 20000,
+          "response": {
+            "response": {
+              "fullResponse": true
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "kd-finish",
+      "name": "Загрузка завершена",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2440,
+        80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      },
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.load_kd_campaign($1, $2::jsonb, $3), opt.mark_spend_loaded($1)",
+        "options": {
+          "queryReplacement": "={{ [$('Кампании').item.json.campaign_id, JSON.stringify($json.body ?? {}), $('Профиль аккаунта').first().json.tz_name || 'UTC'] }}"
+        }
+      }
+    },
+    {
+      "id": "kd-note",
+      "name": "О воркфлоу",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        320
+      ],
+      "parameters": {
+        "width": 560,
+        "height": 170,
+        "content": "## Сбор Kadam (только чтение)\nКлюч: KADAM_API_KEY (Bearer).\nЧитает профиль (GET /me, часовой пояс), расход по площадкам (POST /stats/sites, macrosId = site_id, поле spending) и карточку кампании (GET /campaigns/{id}).\nЗаписи в Kadam (ставки, паузы, чёрные списки) здесь нет."
+      }
+    }
+  ],
+  "connections": {
+    "Каждый час :37": {
+      "main": [
+        [
+          {
+            "node": "Настройки из .env",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Запустить сейчас": {
+      "main": [
+        [
+          {
+            "node": "Настройки из .env",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Настройки из .env": {
+      "main": [
+        [
+          {
+            "node": "Есть кампании KD",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть кампании KD": {
+      "main": [
+        [
+          {
+            "node": "Сеть включена",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Сеть включена": {
+      "main": [
+        [
+          {
+            "node": "Профиль Kadam",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Профиль Kadam": {
+      "main": [
+        [
+          {
+            "node": "Профиль аккаунта",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Профиль аккаунта": {
+      "main": [
+        [
+          {
+            "node": "Кампании и дни",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Кампании и дни": {
+      "main": [
+        [
+          {
+            "node": "Расход по площадкам",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Расход по площадкам": {
+      "main": [
+        [
+          {
+            "node": "Записать расход",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Записать расход": {
+      "main": [
+        [
+          {
+            "node": "Кампании",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Кампании": {
+      "main": [
+        [
+          {
+            "node": "Карточка кампании",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Карточка кампании": {
+      "main": [
+        [
+          {
+            "node": "Загрузка завершена",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Moscow",
+    "saveDataSuccessExecution": "none",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": false,
+    "executionTimeout": 1500,
+    "errorWorkflow": "zaErrors00000001"
+  }
+}
