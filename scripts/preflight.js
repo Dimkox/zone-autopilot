@@ -62,6 +62,7 @@ const NEED = ['account.read', 'stats.read', 'campaigns.read', 'campaigns.toggle'
     const binom = require('./binom');
     await safe('Binom', async () => {
       if (!E.BINOM_URL || !E.BINOM_API_KEY) return say('НЕТ', 'Binom: заполните BINOM_URL и BINOM_API_KEY в .env');
+      if ((E.BINOM_PROXY || '').trim()) binom.parseBinomProxy(E.BINOM_PROXY.trim());
       const zt = E.BINOM_ZONE_TOKEN || 'token_1', ct = E.BINOM_CAMPAIGN_TOKEN || 'token_2';
       const cmap = binom.parseCampaignMap(E.BINOM_CAMPAIGN_MAP);
       const camps = await binom.listCampaigns(E.BINOM_URL, E.BINOM_API_KEY);

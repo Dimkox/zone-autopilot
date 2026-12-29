@@ -123,10 +123,133 @@ function buildQuery(params) {
   return qs ? '?' + qs : '';
 }
 
+function parseBinomProxy(proxy) {
+  let parsed;
+  try { parsed = new URL(proxy); } catch {
+    throw new Error('BINOM_PROXY должен быть HTTP URL прокси');
+  }
+  if (parsed.protocol !== 'http:' || !parsed.hostname) {
+    throw new Error('BINOM_PROXY должен быть HTTP URL прокси');
+  }
+  return parsed;
+}
+
+function proxyFetch(target, options, proxy) {
+  const http = require('node:http');
+  const https = require('node:https');
+  const tls = require('node:tls');
+  const net = require('node:net');
+  const zlib = require('node:zlib');
+  const url = new URL(target);
+  const prx = parseBinomProxy(proxy);
+  const signal = options.signal;
+
+  return new Promise((resolve, reject) => {
+    const sockets = new Set();
+    let done = false;
+    const track = s => { if (s) sockets.add(s); return s; };
+    const cleanup = () => {
+      done = true;
+      if (signal) signal.removeEventListener('abort', abort);
+    };
+    const fail = err => {
+      if (done) return;
+      cleanup();
+      for (const s of sockets) s.destroy();
+      reject(err);
+    };
+    const abort = () => fail(signal.reason || new Error('Binom request aborted'));
+    if (signal) {
+      if (signal.aborted) return fail(signal.reason || new Error('Binom request aborted'));
+      signal.addEventListener('abort', abort, { once: true });
+    }
+    try {
+      if (url.protocol !== 'https:' && url.protocol !== 'http:') throw new Error('Неверный BINOM_URL');
+      const proxyHeaders = {};
+      if (prx.username || prx.password) {
+        const auth = decodeURIComponent(prx.username) + ':' + decodeURIComponent(prx.password);
+        proxyHeaders['proxy-authorization'] = 'Basic ' + Buffer.from(auth).toString('base64');
+      }
+      const proxyHost = prx.hostname.replace(/^\[|\]$/g, '');
+      const host = url.hostname.replace(/^\[|\]$/g, '');
+      const port = Number(url.port || (url.protocol === 'https:' ? 443 : 80));
+
+      const receive = res => {
+        const chunks = [];
+        res.on('data', c => chunks.push(c));
+        res.on('error', fail);
+        res.on('end', () => {
+          if (done) return;
+          try {
+            let body = Buffer.concat(chunks);
+            const encoding = String(res.headers['content-encoding'] || '').toLowerCase();
+            if (encoding === 'gzip') body = zlib.gunzipSync(body);
+            else if (encoding === 'deflate') body = zlib.inflateSync(body);
+            else if (encoding === 'br') body = zlib.brotliDecompressSync(body);
+            else if (encoding && encoding !== 'identity') throw new Error('Неподдерживаемое сжатие ответа Binom');
+            const status = res.statusCode;
+            const response = new Response([204, 205, 304].includes(status) ? null : body, { status });
+            cleanup();
+            for (const s of sockets) s.destroy();
+            resolve(response);
+          } catch (e) { fail(e); }
+        });
+      };
+
+      const headers = { ...options.headers, 'accept-encoding': 'identity', connection: 'close' };
+      if (url.protocol === 'http:') {
+        const req = http.request({
+          host: proxyHost, port: Number(prx.port || 80),
+          method: 'GET', path: url.href, agent: false,
+          headers: { ...headers, host: url.host, ...proxyHeaders },
+        }, receive);
+        req.on('socket', track);
+        req.on('error', fail);
+        req.end();
+        return;
+      }
+
+      const authority = (net.isIPv6(host) ? '[' + host + ']' : host) + ':' + port;
+      const connect = http.request({
+        host: proxyHost, port: Number(prx.port || 80),
+        method: 'CONNECT', path: authority, agent: false,
+        headers: { host: authority, ...proxyHeaders },
+      });
+      connect.on('socket', track);
+      connect.on('error', fail);
+      connect.on('connect', (res, socket, head) => {
+        track(socket);
+        if (done) return socket.destroy();
+        if (res.statusCode !== 200) return fail(new Error('Binom proxy CONNECT: HTTP ' + res.statusCode));
+        if (head && head.length) socket.unshift(head);
+        const secure = track(tls.connect({
+          socket, servername: net.isIP(host) ? undefined : host,
+          rejectUnauthorized: true,
+        }));
+        secure.on('error', fail);
+        secure.once('secureConnect', () => {
+          if (done) return;
+          const req = https.request({
+            host, port, servername: net.isIP(host) ? undefined : host,
+            method: 'GET', path: url.pathname + url.search,
+            headers: { ...headers, host: url.host },
+            agent: false,
+            createConnection: () => secure,
+          }, receive);
+          req.on('error', fail);
+          req.end();
+        });
+      });
+      connect.end();
+    } catch (e) { fail(e); }
+  });
+}
+
 async function binomRequest(baseUrl, apiKey, endpoint, params = {}, opts = {}) {
   const root = String(baseUrl || '').replace(/\/+$/, '');
   const url = `${root}/public/api/v1${endpoint}${buildQuery(params)}`;
-  const fetchFn = opts.fetch || fetch;
+  const proxy = String(opts.proxy !== undefined ? opts.proxy : (process.env.BINOM_PROXY || '')).trim();
+  const fetchFn = opts.fetch || (proxy ? (target, options) => proxyFetch(target, options, proxy) : fetch);
   const r = await fetchFn(url, {
     method: 'GET',
     headers: { 'api-key': String(apiKey || '') },
@@ -228,6 +351,7 @@ module.exports = {
   normalizeConversion,
   normalizeVisitsReport,
   binomRequest,
+  parseBinomProxy,
   listCampaigns,
   listTrafficSources,
   fetchConversions,

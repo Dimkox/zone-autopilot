@@ -145,7 +145,8 @@
               "maxRequests": 200,
               "requestInterval": 200
             }
-          }
+          },
+          "proxy": "={{ ($env.BINOM_PROXY || '').trim() }}"
         }
       },
       "credentials": {
@@ -282,7 +283,8 @@
         "authentication": "genericCredentialType",
         "genericAuthType": "httpHeaderAuth",
         "options": {
-          "timeout": 30000
+          "timeout": 30000,
+          "proxy": "={{ ($env.BINOM_PROXY || '').trim() }}"
         }
       },
       "credentials": {
@@ -377,7 +379,8 @@
               "fullResponse": true,
               "neverError": true
             }
-          }
+          },
+          "proxy": "={{ ($env.BINOM_PROXY || '').trim() }}"
         }
       },
       "credentials": {
