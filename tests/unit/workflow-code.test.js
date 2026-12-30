@@ -318,6 +318,23 @@ test('Binom: запрос зоны лида идёт через прокси и 
   assert.equal(node(wf, 'zaBinom-ifzone').parameters.conditions.conditions[0].leftValue, '={{ $json.lookup === true }}');
 });
 
+// Параметры узлов Postgres заданы выражениями n8n. Здесь вычисляется код внутри {{ }}: ошибка в нём на сервере
+// остановила сборщик 30.12.2026 (значение параметра оказалось не массивом).
+test('Binom: параметры запросов узлов Postgres вычисляются в массив значений', async () => {
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const evalExpr = (text, { json = {}, nodes = {}, env = binomEnv } = {}) => {
+    const m = String(text).match(/^=\{\{([\s\S]*)\}\}$/);
+    assert.ok(m, 'выражение имеет вид ={{ … }}');
+    const $ = name => ({ first: () => (nodes[name] || [{ json: {} }])[0], all: () => nodes[name] || [] });
+    return new AsyncFunction('$json', '$env', '$', 'return ' + m[1])(json, env, $);
+  };
+  const param = id => node(workflow('10-collect-binom.json'), id).parameters.options.queryReplacement;
+  const norm = { 'Нормализовать конверсии': [{ json: { rows: binomLeads } }] };
+  assert.deepEqual(await evalExpr(param('zaBinom-knownzones'), { nodes: norm }), [JSON.stringify(binomLeads.map(r => r.sub_id))]);
+  assert.deepEqual(await evalExpr(param('zaBinom-knownzones'), { nodes: { 'Нормализовать конверсии': [{ json: { rows: [] } }] } }), ['[]']);
+  assert.deepEqual(await evalExpr(param('zaBinom-0003'), { json: { rows: binomLeads } }), [JSON.stringify(binomLeads), 'token_1', 'token_2']);
+});
+
 // ===== Remoby и TrafficStars: карточки =====
 test('Remoby: карточка кампании, адрес и заголовок', async () => {
   const code = node(workflow('28-collect-remoby.json'), 'rm-card').parameters.jsCode;

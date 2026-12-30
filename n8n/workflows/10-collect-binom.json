@@ -449,7 +449,7 @@
         "operation": "executeQuery",
         "query": "SELECT coalesce(jsonb_agg(DISTINCT k.subid), '[]'::jsonb) AS subids FROM opt.click k WHERE k.zone_id <> '' AND k.subid IN (SELECT jsonb_array_elements_text($1::jsonb))",
         "options": {
-          "queryReplacement": "={{ [JSON.stringify($('Нормализовать конверсии').first().json.rows || []).map(r => r.sub_id)] }}"
+          "queryReplacement": "={{ [JSON.stringify(($('Нормализовать конверсии').first().json.rows || []).map(r => r.sub_id))] }}"
         }
       },
       "credentials": {
