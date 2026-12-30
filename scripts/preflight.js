@@ -19,7 +19,7 @@ const NEED = ['account.read', 'stats.read', 'campaigns.read', 'campaigns.toggle'
   if (RM.length && !(E.REMOBY_API_KEY || '').trim()) say('!', 'Remoby: заданы REMOBY_CAMPAIGN_IDS, но REMOBY_API_KEY пуст. Сеть выключена, пока нет ключа');
   if (KD.length) {
     if (!E.KADAM_API_KEY) say('НЕТ', 'Kadam: заданы KADAM_CAMPAIGN_IDS, но KADAM_API_KEY пуст');
-    else say('ок', `Kadam: ключ задан, кампаний ${KD.length} (${KD.join(', ')}), режим только чтение`);
+    else say('ок', `Kadam: ключ задан, кампаний ${KD.length} (${KD.join(', ')}), отключение зон — только запись, ставки площадок при оплате за клик — в режиме auto`);
   }
   if (TS.length) {
     if (!E.TRAFFICSTARS_REFRESH_TOKEN) say('НЕТ', 'TrafficStars: заданы TRAFFICSTARS_CAMPAIGN_IDS, но TRAFFICSTARS_REFRESH_TOKEN пуст');
@@ -50,26 +50,37 @@ const NEED = ['account.read', 'stats.read', 'campaigns.read', 'campaigns.toggle'
     if (top) say(['1', '100'].includes(top[0]) ? 'ок' : '!', `100% ставки в этой сети записывается как ${top[0]}`); else say('!', 'зон пока нет: единица коэффициента определится после первых показов');
   });
   if (RE.length) await safe('ReachEffect', async () => {
+    const cpc = require('./cpc'), mode = E.OPTIMIZER_MODE || 'shadow';
     const re = p => call(`${E.REACHEFFECT_API_URL}${p}`, { headers: { Authorization: `Bearer ${E.REACHEFFECT_API_KEY}` } }), base = +(E.REACHEFFECT_BASE_CPM || E.BASE_CPM), top = E.REACHEFFECT_MAX_CPM;
     const k = await re('/account'); if (k.s === 401) return say('НЕТ', 'ReachEffect: ключ не принят (401). Выпустите новый: MyAccount → API access');
     if (k.s === 403) return say('НЕТ', 'ReachEffect: ответ 403. У ключа нет права account.read или закрыт IP сервера');
     if (k.s !== 200) return say('НЕТ', `ReachEffect: проверка ключа, ответ ${k.s}`);
-    const has = k.b?.api_key?.scopes, miss = Array.isArray(has) ? [...NEED, ...(top ? ['campaigns.write'] : [])].filter(x => !['*', x, x.replace(/\..*/, '.*')].some(y => has.includes(y))) : []; if (miss.length) say('НЕТ', `ReachEffect: ключу не хватает прав: ${miss.join(', ')}`); else say('ок', 'ReachEffect: ключ принят, прав достаточно');
+    const has = k.b?.api_key?.scopes, miss = Array.isArray(has) ? [...NEED, ...(top || E.REACHEFFECT_MAX_CPC ? ['campaigns.write'] : [])].filter(x => !['*', x, x.replace(/\..*/, '.*')].some(y => has.includes(y))) : []; if (miss.length) say('НЕТ', `ReachEffect: ключу не хватает прав: ${miss.join(', ')}`); else say('ок', 'ReachEffect: ключ принят, прав достаточно');
     const f = await re('/filters?type=subid_excl'), offered = f.b?.offered_types; if (f.s !== 200) say('НЕТ', `ReachEffect: чёрные списки, ответ ${f.s}`); else if (Array.isArray(offered) && !offered.includes('subid_excl')) say('НЕТ', 'ReachEffect: сеть не даёт создавать списки источников (subid_excl). Отключать их будет нечем, спросите поддержку');
     for (const id of RE) {
       const c = await re(`/campaigns/ron/${id}`); if (c.s !== 200) { say('НЕТ', `ReachEffect: кампания ${id}, ответ ${c.s}. Проверьте номер`); continue; }
       const a = await re(`/campaigns/ron/${id}/ads?per_page=100`), on = (a.b?.data || []).filter(x => x.isactive && !x.is_deleted && x.bid_amount > 0), b = [...new Set(on.map(x => x.bid_amount))];
-      say('ок', `ReachEffect: кампания ${id}, ставка ${b.join(' и ') || '—'}, ${c.b.is_paused ? 'остановлена' : 'включена'}`);
-      if (c.b.ad_type !== 11) say('!', `кампания ${id}: формат не popunder (${c.b.ad_type_label || c.b.ad_type})`);
-      if (c.b.selling_type !== 1) say('НЕТ', `кампания ${id}: оплата не по CPM. SmartCPA и другие модели сами меняют ставку, поставьте CPM`);
+      // модель оплаты читается из карточки сети: 0 = оплата за клик, 1 = за показы, остальное = за действие
+      const model = cpc.payModel('reacheffect', c.b), d = c.b.use_daily_budget ? +c.b.daily_budget : 0;
+      say('ок', `ReachEffect: кампания ${id}, оплата ${model === 'CPA' ? `за действие (тип ${c.b.selling_type})` : model}, ставка ${b.join(' и ') || '—'}, ${c.b.is_paused ? 'остановлена' : 'включена'}`);
+      if (c.b.ad_type !== 11) say(model === 'CPC' ? 'ок' : '!', `кампания ${id}: формат ${c.b.ad_type_label || c.b.ad_type}`);
+      if (model === 'CPA') say('НЕТ', `кампания ${id}: оплата не по CPM и не по CPC (тип ${c.b.selling_type}). SmartCPA и другие модели сами меняют ставку, поставьте CPM или CPC`);
       if (a.s !== 200) say('НЕТ', `кампания ${id}: объявления, ответ ${a.s}`); else if (!b.length) say('!', `кампания ${id}: нет работающих объявлений со ставкой`);
       else if (b.length > 1) say('!', `кампания ${id}: у объявлений разные ставки. Источники чистить буду, ставку менять нет`);
-      else { const r = b[0] / base; if (!(r >= 0.2 && r <= 5)) say('НЕТ', `кампания ${id}: ставка ${b[0]} не похожа на REACHEFFECT_BASE_CPM=${base}. Впишите в .env ставку в долларах`); }
-      const d = c.b.use_daily_budget ? +c.b.daily_budget : 0; if (!(d > 0)) say('!', `кампания ${id}: дневного бюджета нет. Поставьте его в кабинете: резкий расход ограничивает только он`);
-      if (top) { if (!(+top >= Math.max(...b, 0))) say('НЕТ', `кампания ${id}: REACHEFFECT_MAX_CPM=${top} ниже нынешней ставки ${b}. Поднимите потолок или оставьте его пустым`); else if (d > 0) say('ок', `ставку поднимаю сам до ${top}, дневной бюджет ${d}`); }
+      else if (model === 'CPC') {
+        // оплата за клик: ставка сверяется с REACHEFFECT_BASE_CPC, потолок REACHEFFECT_MAX_CPC — с нынешней ставкой
+        if (c.b.use_dynamic_costs === true || ['1', 'true', 'on'].includes(String(c.b.use_dynamic_costs)) || +c.b.default_bid_type === 1 || +c.b.bidruleset_id > 0) say('!', `кампания ${id}: ставку меняет сама сеть (автоподъём, умная ставка или правила ставок). Выключите в кабинете, иначе ставку за клик не меняю`);
+        const m = await re(`/campaigns/ron/${id}/min-bid`), min = m.s === 200 ? +m.b?.campaigns : NaN;
+        if (Number.isNaN(min)) say('!', `кампания ${id}: минимальная ставка сети не прочитана (ответ ${m.s}). Ставку считаю без неё`);
+        for (const [l, t] of cpc.bidChecks({ id, bid: b[0], settings: cpc.bidSettings(E, 'reacheffect', 'CPC'), min, mode, daily: d, label: 'ставку за клик' })) say(l, t);
+      } else if (model === 'CPM') { const r = b[0] / base; if (!(r >= 0.2 && r <= 5)) say('НЕТ', `кампания ${id}: ставка ${b[0]} не похожа на REACHEFFECT_BASE_CPM=${base}. Впишите в .env ставку в долларах`); }
+      if (!(d > 0)) say('!', `кампания ${id}: дневного бюджета нет. Поставьте его в кабинете: резкий расход ограничивает только он`);
+      // потолок CPM к кампании за клик не относится: там другая единица, для неё есть REACHEFFECT_MAX_CPC
+      if (top && model === 'CPM') { if (!(+top >= Math.max(...b, 0))) say('НЕТ', `кампания ${id}: REACHEFFECT_MAX_CPM=${top} ниже нынешней ставки ${b}. Поднимите потолок или оставьте его пустым`); else if (d > 0) say('ок', `ставку поднимаю сам до ${top}, дневной бюджет ${d}`); }
     }
   });
   if (KD.length && E.KADAM_API_KEY) await safe('Kadam', async () => {
+    const cpc = require('./cpc'), mode = E.OPTIMIZER_MODE || 'shadow';
     const kb = (E.KADAM_API_URL || 'https://partners.kadam.net/api/v1').replace(/\/+$/, '');
     const kh = { headers: { Authorization: `Bearer ${E.KADAM_API_KEY}`, Accept: 'application/json' } };
     const me = await call(`${kb}/me`, kh);
@@ -89,6 +100,13 @@ const NEED = ['account.read', 'stats.read', 'campaigns.read', 'campaigns.toggle'
       const bids = Array.isArray(d.bids) ? d.bids.map(x => x.bid).join('/') : '—';
       say('ок', `Kadam: кампания ${id} «${d.name}», оплата ${pm}, ставка ${bids}, статус ${d.status === 10 ? 'активна' : d.status}, дневной лимит ${d.dayMoneyLimit ?? '—'}`);
       if (home && d.url && !String(d.url).toLowerCase().includes(home)) say('!', `Kadam: кампания ${id} ведёт не на ${home}`);
+      if (String(d.cpType) === '0') {
+        // оплата за клик: ставка площадки = целевая цена лида × CR, потолок KADAM_MAX_CPC. Ставка кампании (самая высокая
+        // из ставок по странам, как в сборщике) сверяется с KADAM_BASE_CPC и остаётся для площадок без своей ставки
+        const own = Array.isArray(d.bids) ? d.bids.map(x => String(x?.bid ?? '').trim()).filter(x => /^[0-9]+([.][0-9]+)?$/.test(x)) : [];
+        if (!own.length) say('!', `Kadam: кампания ${id}: ставка кампании не прочитана. Ставки площадок считать не от чего`);
+        else for (const [l, t] of cpc.bidChecks({ id, bid: Math.max(...own), settings: cpc.bidSettings(E, 'kadam', 'CPC'), min: cpc.num(E.KADAM_MIN_CPC), mode, daily: +d.dayMoneyLimit, label: 'ставки площадок' })) say(l, t);
+      }
     }
     if ((E.TRACKER || '').trim().toLowerCase() === 'binom') {
       const map = String(E.BINOM_CAMPAIGN_MAP || '');
