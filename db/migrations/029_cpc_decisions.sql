@@ -1,6 +1,6 @@
--- 028: решения по ставкам при оплате за клик и их запись в Kadam. Продолжение миграции 027 (модель оплаты, клики, ставки площадок).
+-- 029: решения по ставкам при оплате за клик и их запись в Kadam. Продолжение миграции 028 (модель оплаты, клики, ставки площадок).
 -- Ставка за клик = целевой CPL гео × CR (клик → регистрация) со сглаживанием к CR кампании, шаг не больше ±20% за сутки,
--- не выше MAX_CPC и не ниже минимума сети. Без минимума данных ставку не трогаем.
+-- не выше MAX_CPC и не ниже минимума сети. Без минимума данных ставку не трогаем. Сутки — московские (GMT+3), как в 027_msk_day.
 -- ReachEffect: цены отдельного источника (subid) у сети нет, меняется ставка кампании — той же очередью, что и CPM (bid).
 -- Kadam: сеть умеет ставку площадки (PUT /stats/sites/bids) — своя очередь site_bid (kd_claim / kd_finish) и воркфлоу 47.
 -- В режиме shadow решения только записываются: kd_claim в shadow ничего не выдаёт.
@@ -29,8 +29,8 @@ BEGIN
   -- без потолка ставку не ведём: неизвестно, выше какой цены за клик платить нельзя
   IF c.max_cpm IS NULL THEN RETURN format('%sCPC: ставки не меняю: потолок %s не задан.', pre, opt.cap_var(c.network, c.net_pay_model)); END IF;
   tg := opt.lead_target(p_campaign);
-  -- «за сутки» считается в сутках сети, как и её отчёты, а не по Москве
-  ds := opt.net_today(c)::timestamp AT TIME ZONE opt.net_tz(c.network, c.net_tz);
+  -- «за сутки» считается в московских сутках, как и все отчёты (027_msk_day)
+  ds := opt.msk_start(opt.msk_today());
   SELECT * INTO b FROM opt.cpc_basis(p_campaign);
   -- без минимума кликов кампании CR — одна априорная догадка: ставку не трогаем
   IF b.clicks < c.cpc_min_campaign_clicks THEN
@@ -50,7 +50,7 @@ BEGIN
       RETURN pre||'CPC: ставку кампании не меняю: сегодня её уже опустили до потолка MAX_CPC.';
     END IF;
     SELECT * INTO pl FROM opt.cpc_plan(c.base_cpm, tg*b.cr, c.min_bid, c.max_cpm,
-      c.bid_since >= opt.net_today(c) OR EXISTS (SELECT 1 FROM opt.decision WHERE campaign_id=p_campaign AND action='bid' AND status='applied' AND applied_at >= ds),
+      c.bid_since >= opt.msk_today() OR EXISTS (SELECT 1 FROM opt.decision WHERE campaign_id=p_campaign AND action='bid' AND status='applied' AND applied_at >= ds),
       c.cpc_min_change, c.cpc_step, 2);
     IF pl.bid IS NULL THEN
       RETURN format('%sCPC: ставку кампании не меняю: %s. Ставка $%s, CR %s%% (кликов %s, рег. %s%s), цель лида $%s, потолок $%s.',
@@ -102,7 +102,7 @@ END $$;
 -- ===== 2. Запись ставок площадок в Kadam ======================================================================
 -- Выдача из очереди для воркфлоу 47. В режиме shadow (и любом не auto) не выдаёт ничего: в сеть не пишем.
 CREATE OR REPLACE FUNCTION kd_claim(p_limit int DEFAULT 40)
-RETURNS TABLE (decision_id bigint, campaign_id text, net_id text, zone_id text, bid text, day_from date, day_to date)
+RETURNS TABLE (decision_id bigint, campaign_id text, net_id text, zone_id text, bid text, day_from text, day_to text)
 LANGUAGE plpgsql SET enable_nestloop = off SET jit = off AS $$
 BEGIN
   -- отправка не завершилась: повтор ставки безопасен, сеть просто перезапишет её тем же значением
@@ -124,7 +124,7 @@ BEGIN
       WHEN coalesce(z.locked,false) THEN 'площадка закреплена: '||coalesce(z.lock_reason,'вручную')
       WHEN coalesce(z.state,'active') <> 'active' THEN 'площадка отключена'
       WHEN n.enabled IS FALSE THEN 'площадка в чёрном списке сети'
-      WHEN b.created_at < opt.net_today(c) THEN 'решение вчерашнее'
+      WHEN b.created_at < opt.msk_today() THEN 'решение вчерашнее'
       WHEN c.max_cpm IS NULL THEN format('потолок %s убран', opt.cap_var(c.network, c.net_pay_model))
       WHEN b.new_weight > c.max_cpm THEN format('выше потолка %s %s', opt.cap_var(c.network, c.net_pay_model), c.max_cpm)
       WHEN c.min_bid IS NOT NULL AND b.new_weight < c.min_bid THEN format('ниже минимума сети %s', c.min_bid)
@@ -142,7 +142,7 @@ BEGIN
 
   RETURN QUERY
   WITH q AS (
-    SELECT x.id, x.new_weight, c.net_id, opt.net_today(c) AS nd
+    SELECT x.id, x.new_weight, c.net_id, opt.msk_today() AS nd
     FROM opt.decision x JOIN opt.campaign_cfg c USING (campaign_id)
     WHERE c.network='kadam' AND c.managed AND opt.eff_mode(c)='auto' AND opt.is_cpc(c.net_pay_model)
       AND x.action='site_bid' AND x.level='zone' AND x.status='queued'
@@ -153,8 +153,9 @@ BEGIN
     UPDATE opt.decision AS x SET status='sending', claimed_at=now(), attempts=x.attempts+1
     WHERE x.id IN (SELECT id FROM q) AND x.status='queued' RETURNING x.*
   )
-  -- окно контрольного чтения: последние 30 суток сети, только площадки со ставкой (view = bids)
-  SELECT u.id, u.campaign_id, q.net_id, u.unit_id, trim_scale(round(u.new_weight::numeric,4))::text, q.nd-30, q.nd
+  -- окно контрольного чтения: последние 30 московских суток (отчёт запрашивается по поясу +3), только площадки со ставкой (view = bids).
+  -- Сутки выходят текстом YYYY-MM-DD: дата из Postgres приходит в узел n8n объектом Date по времени контейнера и в ISO-строке теряет сутки
+  SELECT u.id, u.campaign_id, q.net_id, u.unit_id, trim_scale(round(u.new_weight::numeric,4))::text, to_char(q.nd-30,'YYYY-MM-DD'), to_char(q.nd,'YYYY-MM-DD')
   FROM upd u JOIN q ON q.id=u.id ORDER BY u.id;
 END $$;
 

@@ -1,7 +1,9 @@
--- 027: модель оплаты кампании из сети и данные для ставок по CPC. До этой миграции автопилот умел только CPM.
+-- 028: модель оплаты кампании из сети и данные для ставок по CPC. До этой миграции автопилот умел только CPM.
 -- Модель оплаты приносит карточка сети (ReachEffect: selling_type, 0 = CPC, 1 = CPM; Kadam: cpType, 0 = CPC),
 -- она хранится в campaign_cfg.net_pay_model. В .env модель не задаётся и не угадывается.
--- Здесь только чтение и настройки. Решения по CPC и запись ставок в Kadam — миграция 028.
+-- Сутки везде московские (GMT+3), как в 027_msk_day: Kadam отдаёт отчёт по поясу +3, TrafficStars делится по часам.
+-- ReachEffect оставляет свои сутки (у его API нет ни часов, ни пояса): эти строки zone_spend сдвинуты не больше чем на сутки.
+-- Здесь только чтение и настройки. Решения по CPC и запись ставок в Kadam — миграция 029.
 SET search_path = opt, public;
 
 -- Правка тела функции на месте. pg_temp живёт до конца сеанса, поэтому определяется в каждой миграции заново
@@ -13,10 +15,11 @@ BEGIN
 END $$;
 
 -- ===== 1. Схема ==============================================================================================
-ALTER TABLE zone_spend ADD COLUMN clicks bigint NOT NULL DEFAULT 0 CHECK (clicks >= 0);   -- клики сети по зоне за сутки сети
+ALTER TABLE zone_spend ADD COLUMN clicks bigint NOT NULL DEFAULT 0 CHECK (clicks >= 0);   -- клики сети по зоне за московские сутки
+ALTER TABLE ts_spot_day_utc ADD COLUMN clicks bigint NOT NULL DEFAULT 0;                   -- клики площадки за сутки UTC из отчёта by-spot
 ALTER TABLE campaign_cfg ADD COLUMN min_bid float8 CHECK (min_bid >= 0);                  -- минимум ставки сети; NULL = неизвестен
 ALTER TABLE campaign_cfg
-  ADD COLUMN cpc_window_days          int    NOT NULL DEFAULT 14   CHECK (cpc_window_days > 0),            -- полные сутки сети для CR
+  ADD COLUMN cpc_window_days          int    NOT NULL DEFAULT 14   CHECK (cpc_window_days > 0),            -- полные московские сутки для CR
   ADD COLUMN cpc_min_clicks           int    NOT NULL DEFAULT 50   CHECK (cpc_min_clicks > 0),             -- меньше кликов у зоны: ставку не трогаем
   ADD COLUMN cpc_min_campaign_clicks  int    NOT NULL DEFAULT 200  CHECK (cpc_min_campaign_clicks > 0),   -- то же для ставки кампании
   ADD COLUMN cpc_prior_clicks         int    NOT NULL DEFAULT 100  CHECK (cpc_prior_clicks > 0),           -- априорные клики сглаживания
@@ -31,12 +34,12 @@ ALTER TABLE decision ADD CONSTRAINT decision_action_check CHECK (action IN ('kil
 -- ===== 2. Помощники ==========================================================================================
 -- Кампания с оплатой за клик. Пока карточка не прочитана, модель неизвестна и кампания считается CPM, как раньше
 CREATE FUNCTION is_cpc(p_model text) RETURNS boolean LANGUAGE sql IMMUTABLE AS $$ SELECT upper(coalesce(p_model,'')) = 'CPC' $$;
--- Пояс суток сети: тот же, что у *_days() сборщиков (re_days — Европа/Амстердам, kd_days — пояс аккаунта, по умолчанию UTC)
-CREATE FUNCTION net_tz(p_network text, p_tz text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
-  SELECT CASE p_network WHEN 'reacheffect' THEN coalesce(p_tz,'Europe/Amsterdam') ELSE coalesce(p_tz,'UTC') END
-$$;
--- Сегодняшние сутки сети
-CREATE FUNCTION net_today(c opt.campaign_cfg) RETURNS date LANGUAGE sql STABLE AS $$ SELECT (now() AT TIME ZONE opt.net_tz(c.network, c.net_tz))::date $$;
+-- Пояс суток один для всех сетей — Москва (GMT+3), как в 027_msk_day
+CREATE FUNCTION day_tz() RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT 'Europe/Moscow'::text $$;
+-- Начало суток по Москве
+CREATE FUNCTION msk_start(d date) RETURNS timestamptz LANGUAGE sql IMMUTABLE AS $$ SELECT d::timestamp AT TIME ZONE 'Europe/Moscow' $$;
+-- Сегодняшние сутки по Москве
+CREATE FUNCTION msk_today() RETURNS date LANGUAGE sql STABLE AS $$ SELECT (now() AT TIME ZONE opt.day_tz())::date $$;
 -- Имена настроек .env ставки и потолка этой кампании: для CPC свои переменные
 CREATE FUNCTION bid_var(p_network text, p_model text) RETURNS text LANGUAGE sql IMMUTABLE AS $$
   SELECT CASE p_network
@@ -95,23 +98,23 @@ BEGIN
   IF abs(bid/p_cur - 1) < 1e-9 THEN bid := NULL; why := 'ставка уже у цели'; END IF;
 END $$;
 
--- Клики сети и регистрации трекера кампании за последние cpc_window_days полных суток сети.
--- Сутки сети, а не Москвы: клики считает сеть по своим суткам. Лид = событие message (для преролла это регистрация reg).
--- Подозрительные лиды (025) не считаются. Расход и продажи — для отчёта.
+-- Клики сети и регистрации трекера кампании за последние cpc_window_days полных московских суток.
+-- Клики — из zone_spend (stat_date = московские сутки), лиды — по времени клика в московских сутках, как и сам трекер.
+-- Лид = событие message (для преролла это регистрация reg). Подозрительные лиды (025) не считаются. Расход и продажи — для отчёта.
 CREATE FUNCTION cpc_basis(p_campaign text)
 RETURNS TABLE (clicks float8, leads float8, sales float8, suspicious bigint, spend float8, cr float8)
 LANGUAGE sql STABLE SET enable_nestloop = off SET jit = off AS $$
-  WITH w AS (SELECT c.*, (now() AT TIME ZONE opt.net_tz(c.network, c.net_tz))::date AS d1 FROM opt.campaign_cfg c WHERE c.campaign_id=p_campaign),
+  WITH w AS (SELECT c.*, opt.msk_today() AS d1 FROM opt.campaign_cfg c WHERE c.campaign_id=p_campaign),
   k AS (SELECT coalesce(sum(s.clicks),0)::float8 AS clicks, coalesce(sum(s.spend),0)::float8 AS spend
         FROM opt.zone_spend s, w WHERE s.campaign_id=w.campaign_id AND s.stat_date >= w.d1 - w.cpc_window_days AND s.stat_date < w.d1),
   l AS (SELECT (count(DISTINCT e.subid) FILTER (WHERE e.type='message'))::float8 AS leads, (count(DISTINCT e.subid) FILTER (WHERE e.type='sale'))::float8 AS sales
         FROM opt.click k JOIN opt.event e USING (subid), w
         WHERE k.campaign_id=w.campaign_id
-          AND k.clicked_at >= (w.d1 - w.cpc_window_days)::timestamp AT TIME ZONE opt.net_tz(w.network, w.net_tz) AND k.clicked_at < w.d1::timestamp AT TIME ZONE opt.net_tz(w.network, w.net_tz)
+          AND k.clicked_at >= opt.msk_start(w.d1 - w.cpc_window_days) AND k.clicked_at < opt.msk_start(w.d1)
           AND NOT EXISTS (SELECT 1 FROM opt.binom_lead b WHERE b.click_id=k.subid AND b.is_suspicious)),
   s AS (SELECT count(DISTINCT k.subid)::bigint AS n FROM opt.click k JOIN opt.event e USING (subid), w
         WHERE k.campaign_id=w.campaign_id AND e.type='message'
-          AND k.clicked_at >= (w.d1 - w.cpc_window_days)::timestamp AT TIME ZONE opt.net_tz(w.network, w.net_tz) AND k.clicked_at < w.d1::timestamp AT TIME ZONE opt.net_tz(w.network, w.net_tz)
+          AND k.clicked_at >= opt.msk_start(w.d1 - w.cpc_window_days) AND k.clicked_at < opt.msk_start(w.d1)
           AND EXISTS (SELECT 1 FROM opt.binom_lead b WHERE b.click_id=k.subid AND b.is_suspicious))
   SELECT k.clicks, l.leads, l.sales, s.n, k.spend, opt.cpc_smooth(k.clicks, l.leads, w.cpc_prior_cr, w.cpc_prior_clicks) FROM w, k, l, s
 $$;
@@ -120,14 +123,14 @@ $$;
 CREATE FUNCTION cpc_zone_basis(p_campaign text)
 RETURNS TABLE (zone_id text, clicks float8, leads float8, spend float8)
 LANGUAGE sql STABLE SET enable_nestloop = off SET jit = off AS $$
-  WITH w AS (SELECT c.*, (now() AT TIME ZONE opt.net_tz(c.network, c.net_tz))::date AS d1 FROM opt.campaign_cfg c WHERE c.campaign_id=p_campaign),
+  WITH w AS (SELECT c.*, opt.msk_today() AS d1 FROM opt.campaign_cfg c WHERE c.campaign_id=p_campaign),
   k AS MATERIALIZED (SELECT s.zone_id, coalesce(sum(s.clicks),0)::float8 AS clicks, coalesce(sum(s.spend),0)::float8 AS spend
         FROM opt.zone_spend s, w WHERE s.campaign_id=w.campaign_id AND s.stat_date >= w.d1 - w.cpc_window_days AND s.stat_date < w.d1 AND s.zone_id<>''
         GROUP BY 1),
   l AS MATERIALIZED (SELECT k.zone_id, (count(DISTINCT e.subid) FILTER (WHERE e.type='message'))::float8 AS leads
         FROM opt.click k JOIN opt.event e USING (subid), w
         WHERE k.campaign_id=w.campaign_id
-          AND k.clicked_at >= (w.d1 - w.cpc_window_days)::timestamp AT TIME ZONE opt.net_tz(w.network, w.net_tz) AND k.clicked_at < w.d1::timestamp AT TIME ZONE opt.net_tz(w.network, w.net_tz)
+          AND k.clicked_at >= opt.msk_start(w.d1 - w.cpc_window_days) AND k.clicked_at < opt.msk_start(w.d1)
           AND NOT EXISTS (SELECT 1 FROM opt.binom_lead b WHERE b.click_id=k.subid AND b.is_suspicious)
         GROUP BY 1)
   SELECT k.zone_id, k.clicks, coalesce(l.leads,0), k.spend FROM k LEFT JOIN l USING (zone_id)
@@ -246,6 +249,72 @@ SELECT pg_temp.patch('opt.lock_manual(text)', $a$    AND (n.enabled <> (coalesce
          OR (n.bid_mode='cpc' AND (SELECT CASE WHEN n.coeff_raw IS NULL THEN true ELSE abs(n.coeff_raw/d.new_weight-1) > 0.005 END
               FROM opt.decision d WHERE d.campaign_id=n.campaign_id AND d.level='zone' AND d.unit_id=n.zone_id AND d.action='site_bid' AND d.status='applied'
               ORDER BY d.applied_at DESC, d.id DESC LIMIT 1)))$b$);
+
+-- ===== 3b. TrafficStars: клики площадок делятся по часам, как расход (027_msk_day) ==================================
+-- Отчёт по площадкам даёт клики за сутки UTC. Они делятся между московскими сутками по долям кликов кампании
+-- из почасового отчёта — так же, как там делится расход.
+SELECT pg_temp.patch('opt.load_ts_spend(text,date,jsonb)', $a$  INSERT INTO opt.ts_spot_day_utc(campaign_id, zone_id, utc_date, impressions, spend)
+  SELECT p_campaign,
+         trim(coalesce(x->>'spot_id', '')),
+         p_day,
+         sum(greatest(coalesce((x->>'impressions')::numeric, 0), 0))::bigint,
+         sum(greatest(coalesce((x->>'amount')::numeric, 0), 0))
+  FROM jsonb_array_elements(rows) x
+  GROUP BY 2;$a$,
+  $b$  INSERT INTO opt.ts_spot_day_utc(campaign_id, zone_id, utc_date, impressions, spend, clicks)
+  SELECT p_campaign,
+         trim(coalesce(x->>'spot_id', '')),
+         p_day,
+         sum(greatest(coalesce((x->>'impressions')::numeric, 0), 0))::bigint,
+         sum(greatest(coalesce((x->>'amount')::numeric, 0), 0)),
+         coalesce(sum((x->>'clicks')::bigint) FILTER (WHERE coalesce(x->>'clicks','') ~ '^[0-9]+$'), 0)
+  FROM jsonb_array_elements(rows) x
+  GROUP BY 2;$b$);
+SELECT pg_temp.patch('opt.load_ts_spend(text,date,jsonb)', $a$    INSERT INTO opt.zone_spend(campaign_id, zone_id, stat_date, impressions, spend)
+    SELECT campaign_id, zone_id, utc_date, impressions, spend FROM opt.ts_spot_day_utc
+     WHERE campaign_id = p_campaign AND utc_date = p_day
+    ON CONFLICT (campaign_id, zone_id, stat_date) DO UPDATE
+      SET impressions = excluded.impressions, spend = excluded.spend, loaded_at = now();$a$,
+  $b$    INSERT INTO opt.zone_spend(campaign_id, zone_id, stat_date, impressions, spend, clicks)
+    SELECT campaign_id, zone_id, utc_date, impressions, spend, clicks FROM opt.ts_spot_day_utc
+     WHERE campaign_id = p_campaign AND utc_date = p_day
+    ON CONFLICT (campaign_id, zone_id, stat_date) DO UPDATE
+      SET impressions = excluded.impressions, spend = excluded.spend, clicks = excluded.clicks, loaded_at = now();$b$);
+SELECT pg_temp.patch('opt.rebuild_ts_msk(text)', $a$    INSERT INTO opt.zone_spend(campaign_id, zone_id, stat_date, impressions, spend)
+    SELECT p_campaign, s.zone_id, d,
+           round(sum(s.impressions * w.share_i * w.scale_i))::bigint,
+           round(sum(s.spend * w.share_s * w.scale_s)::numeric, 6)
+    FROM opt.ts_spot_day_utc s$a$,
+  $b$    INSERT INTO opt.zone_spend(campaign_id, zone_id, stat_date, impressions, spend, clicks)
+    SELECT p_campaign, s.zone_id, d,
+           round(sum(s.impressions * w.share_i * w.scale_i))::bigint,
+           round(sum(s.spend * w.share_s * w.scale_s)::numeric, 6),
+           round(sum(s.clicks * w.share_c * w.scale_c))::bigint
+    FROM opt.ts_spot_day_utc s$b$);
+SELECT pg_temp.patch('opt.rebuild_ts_msk(text)', $a$        CASE WHEN tot.im > 0 AND sd.im > 0 THEN tot.im::float8 / sd.im ELSE 1 END AS scale_i
+      FROM
+        (SELECT coalesce(sum(x.spend),0)::float8 sp, coalesce(sum(x.impressions),0)::float8 im FROM opt.ts_spot_day_utc x
+          WHERE x.campaign_id = p_campaign AND x.utc_date = s.utc_date) sd,
+        (SELECT coalesce(sum(h.spend),0) sp, coalesce(sum(h.impressions),0) im FROM opt.ts_hour_spend h
+          WHERE h.campaign_id = p_campaign AND (h.hour_utc AT TIME ZONE 'UTC')::date = s.utc_date) tot,
+        (SELECT coalesce(sum(h.spend),0) sp, coalesce(sum(h.impressions),0) im FROM opt.ts_hour_spend h
+          WHERE h.campaign_id = p_campaign AND (h.hour_utc AT TIME ZONE 'UTC')::date = s.utc_date$a$,
+  $b$        CASE WHEN tot.im > 0 AND sd.im > 0 THEN tot.im::float8 / sd.im ELSE 1 END AS scale_i,
+        -- клики площадки делятся по долям кликов часов кампании; кликов в часах нет — по показам, затем по расходу
+        CASE WHEN tot.cl > 0 THEN part.cl / tot.cl
+             ELSE CASE WHEN tot.im > 0 THEN part.im / tot.im
+                  WHEN tot.sp > 0 THEN part.sp / tot.sp
+                  ELSE CASE WHEN (s.utc_date = d) THEN 21.0/24 ELSE 3.0/24 END END END AS share_c,
+        CASE WHEN tot.cl > 0 AND sd.cl > 0 THEN tot.cl / sd.cl ELSE 1 END AS scale_c
+      FROM
+        (SELECT coalesce(sum(x.spend),0)::float8 sp, coalesce(sum(x.impressions),0)::float8 im, coalesce(sum(x.clicks),0)::float8 cl FROM opt.ts_spot_day_utc x
+          WHERE x.campaign_id = p_campaign AND x.utc_date = s.utc_date) sd,
+        (SELECT coalesce(sum(h.spend),0) sp, coalesce(sum(h.impressions),0) im, coalesce(sum(h.clicks),0)::float8 cl FROM opt.ts_hour_spend h
+          WHERE h.campaign_id = p_campaign AND (h.hour_utc AT TIME ZONE 'UTC')::date = s.utc_date) tot,
+        (SELECT coalesce(sum(h.spend),0) sp, coalesce(sum(h.impressions),0) im, coalesce(sum(h.clicks),0)::float8 cl FROM opt.ts_hour_spend h
+          WHERE h.campaign_id = p_campaign AND (h.hour_utc AT TIME ZONE 'UTC')::date = s.utc_date$b$);
+SELECT pg_temp.patch('opt.rebuild_ts_msk(text)', $a$    HAVING round(sum(s.spend * w.share_s)::numeric, 6) > 0 OR round(sum(s.impressions * w.share_i)) > 0;$a$,
+  $b$    HAVING round(sum(s.spend * w.share_s)::numeric, 6) > 0 OR round(sum(s.impressions * w.share_i)) > 0 OR round(sum(s.clicks * w.share_c)) > 0;$b$);
 
 -- ===== 4. Настройки: CPC-кампания берёт ставку и потолок из своих переменных ======================================
 -- Модель знает кампания (net_pay_model из карточки сети), не .env. Пока карточка не прочитана, действуют CPM-переменные,
