@@ -1,0 +1,240 @@
+-- 027/028: оплата за клик. Модель оплаты приходит из карточки сети, ставка = целевой CPL × CR со сглаживанием,
+-- шаг не больше ±20% за сутки, потолок MAX_CPC, минимум сети; ReachEffect — ставка кампании, Kadam — ставки площадок
+\set cfg '{"re_campaign_ids":"500, 77","kd_campaign_ids":"777, 888","mode":"auto","target_lead":"1.5","target_cac":"10","max_cac":"20","re_base_cpm":"0.2","re_max_cpm":"0.55","kd_base_cpm":"0.05","kd_max_cpm":"0.2","re_base_cpc":"0.1","re_max_cpc":"0.3","kd_base_cpc":"0.0015","kd_max_cpc":"0.002","kd_min_cpc":"0.0001"}'
+
+-- площадка CPC: clicks кликов сети за сутки (days дней назад), spend расход, leads registrations, sus подозрительных из них
+CREATE FUNCTION t.cpc(c text, z text, days int, clicks int, spend float8, leads int DEFAULT 0, sus int DEFAULT 0, tz text DEFAULT 'UTC') RETURNS void LANGUAGE plpgsql AS $$
+DECLARE p text := c||'/'||z||'/'||days||'/'; d timestamptz := now() - days * interval '1 day';
+BEGIN
+  INSERT INTO opt.zone_spend(campaign_id,zone_id,stat_date,impressions,spend,clicks) VALUES (c,z,(now() AT TIME ZONE tz)::date-days, clicks*10, spend, clicks)
+    ON CONFLICT (campaign_id,zone_id,stat_date) DO UPDATE SET spend=opt.zone_spend.spend+excluded.spend, impressions=opt.zone_spend.impressions+excluded.impressions, clicks=opt.zone_spend.clicks+excluded.clicks;
+  INSERT INTO opt.click SELECT p||g,c,z,d FROM generate_series(1,leads) g;
+  INSERT INTO opt.event(subid,type,happened_at) SELECT p||g,'message',d FROM generate_series(1,leads) g;
+  INSERT INTO opt.binom_lead(click_id,campaign_id,status,kind,conversed_at,is_suspicious,suspicious_reason) SELECT p||g,c,'reg','message',d,true,'hosting' FROM generate_series(1,sus) g;
+END $$;
+-- решение «ставка площадки» вручную, для проверок при выдаче
+CREATE FUNCTION t.sb(z text, o float8, n float8) RETURNS void LANGUAGE sql AS $$
+  INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,old_weight,new_weight,status) VALUES ('kd777','zone',z,'site_bid','cpc',o,n,'queued') $$;
+-- итог выдачи: сколько выдано и что стало с последним решением площадки. Отдельные операторы: один оператор
+-- увидел бы решение таким, каким оно было до выдачи
+CREATE FUNCTION t.why(z text) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE n int; r text;
+BEGIN
+  SELECT count(*) INTO n FROM opt.kd_claim(40);
+  SELECT status||':'||coalesce(api_response->>'why','-') INTO r FROM opt.decision WHERE campaign_id='kd777' AND unit_id=z AND action='site_bid' ORDER BY id DESC LIMIT 1;
+  RETURN n::text||':'||r;
+END $$;
+
+-- ===== сглаживание и план ставки
+SELECT t.eq('сглаживание: без кликов CR равен априорному', round(opt.cpc_smooth(0,0,0.05,100)::numeric,6), 0.050000);
+SELECT t.eq('сглаживание: мало кликов тянется к кампании', round(opt.cpc_smooth(10,1,0.05,100)::numeric,6), 0.054545);
+SELECT t.eq('сглаживание: много кликов — почти свой CR', round(opt.cpc_smooth(10000,100,0.05,100)::numeric,6), 0.010396);
+SELECT t.eq('сглаживание: мусор не ломает', round(opt.cpc_smooth(NULL,-3,0.05,100)::numeric,6), 0.050000);
+SELECT t.eq('план: шаг вверх не больше 20%', (SELECT bid::text||'/'||coalesce(why,'-') FROM opt.cpc_plan(0.1,0.19,0.001,0.3,false,0.05,0.2,2)), '0.12/-');
+SELECT t.eq('план: шаг вниз не больше 20%', (SELECT bid::text||'/'||coalesce(why,'-') FROM opt.cpc_plan(0.1,0.01,0.001,0.3,false,0.05,0.2,2)), '0.08/-');
+SELECT t.eq('план: цель внутри шага', (SELECT bid::text FROM opt.cpc_plan(0.1,0.113,0.001,0.3,false,0.05,0.2,2)), '0.11');
+SELECT t.eq('план: центы округляются вниз', (SELECT bid::text FROM opt.cpc_plan(0.1,0.15555,0.001,0.3,false,0.05,0.2,2)), '0.12');
+SELECT t.eq('план: выше потолка не идём', (SELECT bid::text FROM opt.cpc_plan(0.1,0.5,0.001,0.2,false,0.05,0.2,2)), '0.12');
+SELECT t.eq('план: минимум сети держит ставку', (SELECT bid::text FROM opt.cpc_plan(0.1,0.001,0.05,0.3,false,0.05,0.2,2)), '0.08');
+SELECT t.eq('план: минимум выше потолка — решение за человеком', (SELECT coalesce(bid::text,'-')||'/'||why FROM opt.cpc_plan(0.1,0.1,0.5,0.3,false,0.05,0.2,2)), '-/минимум сети 0.5 выше потолка MAX_CPC 0.3');
+SELECT t.eq('план: без потолка ставку не трогаем', (SELECT coalesce(bid::text,'-')||'/'||why FROM opt.cpc_plan(0.1,0.2,NULL,NULL,false,0.05,0.2,2)), '-/потолок MAX_CPC не задан');
+SELECT t.eq('план: сегодня уже меняли', (SELECT coalesce(bid::text,'-')||'/'||why FROM opt.cpc_plan(0.1,0.2,0.001,0.3,true,0.05,0.2,2)), '-/ставку уже меняли сегодня');
+SELECT t.eq('план: нет нынешней ставки', (SELECT coalesce(bid::text,'-')||'/'||why FROM opt.cpc_plan(NULL,0.2,0.001,0.3,false,0.05,0.2,2)), '-/нет нынешней ставки');
+SELECT t.eq('план: нулевая ставка — тоже нет', (SELECT coalesce(bid::text,'-')||'/'||why FROM opt.cpc_plan(0,0.2,0.001,0.3,false,0.05,0.2,2)), '-/нет нынешней ставки');
+SELECT t.eq('план: цель 0', (SELECT coalesce(bid::text,'-')||'/'||why FROM opt.cpc_plan(0.1,0,0.001,0.3,false,0.05,0.2,2)), '-/ставка по цели 0');
+SELECT t.eq('план: уже у цели (изменение меньше 5%)', (SELECT coalesce(bid::text,'-')||'/'||why FROM opt.cpc_plan(0.1,0.104,0.001,0.3,false,0.05,0.2,2)), '-/ставка уже у цели');
+SELECT t.eq('план: выше потолка — опускается до потолка сразу', (SELECT bid::text FROM opt.cpc_plan(0.3,0.1,0.001,0.2,false,0.05,0.2,2)), '0.2');
+SELECT t.eq('план: выше потолка, цель выше потолка', (SELECT bid::text FROM opt.cpc_plan(0.3,0.5,0.001,0.2,false,0.05,0.2,2)), '0.2');
+SELECT t.eq('план: 4 знака Kadam, вверх', (SELECT bid::text FROM opt.cpc_plan(0.0015,0.004,0.0001,0.002,false,0.05,0.2,4)), '0.0018');
+SELECT t.eq('план: 4 знака Kadam, вниз', (SELECT bid::text FROM opt.cpc_plan(0.0015,0.00125126,0.0001,0.002,false,0.05,0.2,4)), '0.0012');
+SELECT t.eq('модель CPC', opt.is_cpc('cpc')::text||opt.is_cpc(NULL)::text||opt.is_cpc('CPM')::text, 'truefalsefalse');
+SELECT t.eq('имена настроек зависят от модели', opt.bid_var('reacheffect','CPC')||' '||opt.cap_var('reacheffect','CPC')||' '||opt.bid_var('reacheffect',NULL)||' '||opt.cap_var('kadam','CPC')||' '||opt.bid_var('kadam','CPM')||' '||opt.cap_var('youtarget',NULL)||' '||opt.bid_var('remoby',NULL), 'REACHEFFECT_BASE_CPC REACHEFFECT_MAX_CPC REACHEFFECT_BASE_CPM KADAM_MAX_CPC KADAM_BASE_CPM MAX_CPM REMOBY_BASE_CPM');
+SELECT t.eq('пояс сети', opt.net_tz('reacheffect',NULL)||' '||opt.net_tz('kadam','Europe/Moscow')||' '||opt.net_tz('kadam',NULL)||' '||opt.net_tz('trafficstars',NULL), 'Europe/Amsterdam Europe/Moscow UTC UTC');
+SELECT t.eq('страны кампании из карточки', opt.re_countries('["us",{"code":"ca"}]'::jsonb)||' '||coalesce(opt.re_countries('"gb"'::jsonb),'-')||' '||coalesce(opt.re_countries('null'::jsonb),'-'), 'CA,US GB -');
+
+-- ===== настройки: модель знает кампания, а не .env
+SELECT t.eq('четыре кампании', opt.sync_config(:'cfg'), 4);
+SELECT t.eq('модель не прочитана: работают прежние CPM-переменные', (SELECT string_agg(campaign_id||'='||base_cpm::text||'/'||max_cpm::text||'/'||coalesce(min_bid::text,'-'), ' ' ORDER BY campaign_id) FROM opt.campaign_cfg WHERE network<>'other'), 'kd777=0.05/0.2/- kd888=0.05/0.2/- re500=0.2/0.55/- re77=0.2/0.55/-');
+UPDATE opt.campaign_cfg SET net_name='-2001-video-uk-mob', target_msg=0.9 WHERE campaign_id='re77';
+SELECT t.eq('гео по имени кампании: UK', opt.lead_target('re77'), 1.5::float8);
+UPDATE opt.campaign_cfg SET net_name='-3003-video-br-ios' WHERE campaign_id='re77'; SELECT t.eq('гео по имени: Бразилия', opt.lead_target('re77'), 1::float8);
+UPDATE opt.campaign_cfg SET net_name='-4004-video-de-web' WHERE campaign_id='re77'; SELECT t.eq('гео по имени: Германия', opt.lead_target('re77'), 1.5::float8);
+UPDATE opt.campaign_cfg SET net_name='Kadam-5005-jp' WHERE campaign_id='re77'; SELECT t.eq('гео не распознано: цель кампании', opt.lead_target('re77'), 0.9::float8);
+
+-- ===== ReachEffect: карточка, минимум, клики
+\set recard '{"id":500,"ad_type":4,"selling_type":0,"name":"Video pre-roll US","countries":["US"],"is_active":true,"is_paused":false,"is_deleted":false,"use_daily_budget":true,"daily_budget":50,"pending_state":0}'
+\set reads '[{"id":1,"isactive":true,"bid_amount":0.1},{"id":2,"isactive":true,"bid_amount":0.1}]'
+SELECT opt.load_re_campaign('re500',:'recard',jsonb_build_object('data',:'reads'::jsonb));
+SELECT t.eq('карточка: модель CPC из сети, имя, страны, объявления, лимит', (SELECT net_pay_model||'/'||net_name||'/'||net_countries||'/'||net_ads::text||'/'||day_limit::text||'/'||base_cpm::text||'/'||net_ad_type::text FROM opt.campaign_cfg WHERE campaign_id='re500'), 'CPC/Video pre-roll US/US/{1,2}/50/0.1/4');
+SELECT t.eq('оплата CPC больше не ошибка', (SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'optim:re500%'), 0::bigint);
+SELECT opt.load_re_campaign('re500',replace(:'recard','"selling_type":0','"selling_type":2')::jsonb,jsonb_build_object('data',:'reads'::jsonb));
+SELECT t.eq('SmartCPA: модель CPA и предупреждение', (SELECT net_pay_model||'/'||(SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'optim:re500%' AND body ~ 'не по CPM и не по CPC')::text FROM opt.campaign_cfg WHERE campaign_id='re500'), 'CPA/1');
+SELECT opt.load_re_campaign('re500',replace(:'recard','"pending_state":0','"pending_state":0,"use_dynamic_costs":true')::jsonb,jsonb_build_object('data',:'reads'::jsonb));
+SELECT t.eq('сеть сама меняет ставку: не спорим, предупредили', (SELECT bid_note IS NOT NULL AND EXISTS (SELECT 1 FROM opt.outbox WHERE dedupe_key LIKE 'autobid:re500:%' AND body ~ 'меняет сама сеть') FROM opt.campaign_cfg WHERE campaign_id='re500'), true);
+SELECT opt.load_re_campaign('re500',:'recard',jsonb_build_object('data',:'reads'::jsonb));
+SELECT t.eq('автоподъём выключен: отметка снята', (SELECT bid_note IS NULL AND net_pay_model='CPC' FROM opt.campaign_cfg WHERE campaign_id='re500'), true);
+SELECT opt.load_re_min_bid('re500','{"campaigns":"0.001000"}');
+SELECT t.eq('минимум ставки сети', (SELECT min_bid::text FROM opt.campaign_cfg WHERE campaign_id='re500'), '0.001');
+SELECT opt.load_re_min_bid('re500','{"error":"x"}'); SELECT opt.load_re_min_bid('re500',NULL);
+SELECT t.eq('минимум не прочитан: прежний остаётся', (SELECT min_bid::text FROM opt.campaign_cfg WHERE campaign_id='re500'), '0.001');
+SELECT opt.sync_config(:'cfg');
+SELECT t.eq('CPC-кампания берёт ставку и потолок из своих переменных', (SELECT base_cpm::text||'/'||max_cpm::text||'/'||min_bid::text FROM opt.campaign_cfg WHERE campaign_id='re500'), '0.1/0.3/0.001');
+SELECT opt.sync_config(:'cfg'::jsonb||'{"re_base_cpc":"","re_max_cpc":""}'::jsonb);
+SELECT t.eq('пустые CPC-переменные: ставка откатывается к CPM, потолка нет', (SELECT base_cpm::text||'/'||coalesce(max_cpm::text,'-') FROM opt.campaign_cfg WHERE campaign_id='re500'), '0.2/-');
+SELECT opt.sync_config(:'cfg');
+SELECT t.eq('CPM-кампания живёт по-старому', (SELECT base_cpm::text||'/'||max_cpm::text||'/'||coalesce(net_pay_model,'-') FROM opt.campaign_cfg WHERE campaign_id='re77'), '0.2/0.55/-');
+SELECT opt.load_re_spend('re500',(now() AT TIME ZONE 'Europe/Amsterdam')::date-1,'{"rows":[{"subid":"s1","views":1000,"clicks":120,"paid":0.18},{"subid":"s2","views":"500","clicks":"80","paid":0.1}],"totals":{"paid":0.28}}');
+SELECT t.eq('клики источников записаны', (SELECT string_agg(zone_id||':'||clicks, ' ' ORDER BY zone_id) FROM opt.zone_spend WHERE campaign_id='re500' AND stat_date=(now() AT TIME ZONE 'Europe/Amsterdam')::date-1 AND zone_id LIKE 's_'), 's1:120 s2:80');
+
+-- ===== ReachEffect: база кликов и решение по ставке кампании
+SELECT t.cpc('re500','r1',1,400,0.4,20,2,'Europe/Amsterdam'), t.cpc('re500','r2',3,600,0.6,0,0,'Europe/Amsterdam'), t.cpc('re500','r3',20,5000,5,100,0,'Europe/Amsterdam');
+INSERT INTO opt.event(subid,type,ext_id,happened_at) VALUES ('re500/r1/1/3','sale','s1',now()-interval '1 day');
+SELECT t.eq('база CPC: клики сети и лиды за 14 суток сети; старое и подозрительное не считается', (SELECT clicks::int||'/'||leads::int||'/'||sales::int||'/'||suspicious::int||'/'||round(spend::numeric,2)::text||'/'||round(cr::numeric,6)::text FROM opt.cpc_basis('re500')), '1200/18/1/2/1.28/0.017692');
+SELECT t.eq('CPM-нарастание не трогает CPC-кампанию', opt.ramp('re500'), NULL::text);
+SELECT t.eq('CPC-решения не трогают CPM-кампанию', opt.cpc_bids('re77'), NULL::text);
+UPDATE opt.campaign_cfg SET bid_since=current_date-3 WHERE campaign_id='re500';
+SELECT t.eq('решение CPC: ставка кампании вниз на шаг к цели', opt.cpc_bids('re500'), 'CPC: ставку кампании $0.10 → $0.08. CR 1.77% (кликов 1200, рег. 18, подозрительных лидов не считано 2), цель лида $2.00, потолок $0.30.');
+SELECT t.eq('запись решения', (SELECT level||'/'||action||'/'||rule||'/'||status||'/'||old_weight::text||'/'||new_weight::text||'/'||round(spend::numeric,2)::text||'/'||events::text FROM opt.decision WHERE campaign_id='re500' AND action='bid'), 'campaign/bid/cpc/queued/0.1/0.08/1.28/18');
+SELECT t.eq('второе решение в очередь не попадает', opt.cpc_bids('re500'), NULL::text);
+CREATE TEMP TABLE q AS SELECT * FROM opt.claim_calls(100,'reacheffect');
+SELECT t.eq('в очередь выдаётся PATCH ставки', (SELECT method||' '||path||' '||body::text||' '||verify_path FROM q), 'PATCH /campaigns/ron/500/bids {"mode": "set", "value": 0.08, "ad_ids": [1, 2]} /campaigns/ron/500/ads?per_page=100');
+SELECT t.eq('запись подтверждена чтением объявлений', opt.finish_decision((SELECT decision_id FROM q),'{200}','{"data":[{"id":1,"isactive":true,"bid_amount":0.08},{"id":2,"isactive":true,"bid_amount":0.08}]}'), 'applied');
+SELECT t.eq('база ставки обновлена', (SELECT base_cpm::text||'/'||net_cpm::text||'/'||(bid_since=current_date)::text FROM opt.campaign_cfg WHERE campaign_id='re500'), '0.08/0.08/true');
+SELECT t.eq('за сутки ставку не меняют дважды', opt.cpc_bids('re500'), 'CPC: ставку кампании не меняю: ставку уже меняли сегодня. Ставка $0.08, CR 1.77% (кликов 1200, рег. 18, подозрительных лидов не считано 2), цель лида $2.00, потолок $0.30.');
+-- shadow: только запись, в сеть ничего не идёт. Запись прошлого дня не мешает: в shadow применённых сегодня нет
+UPDATE opt.campaign_cfg SET mode='shadow', bid_since=current_date-3 WHERE campaign_id='re500';
+UPDATE opt.decision SET applied_at=now()-interval '2 days' WHERE campaign_id='re500' AND status='applied';
+SELECT t.eq('shadow: решение записано с пометкой', opt.cpc_bids('re500'), '[shadow] CPC: ставку кампании $0.08 → $0.07. CR 1.77% (кликов 1200, рег. 18, подозрительных лидов не считано 2), цель лида $2.00, потолок $0.30.');
+SELECT t.eq('shadow: в очередь не попадает', (SELECT count(*) FROM opt.claim_calls(100,'reacheffect'))||':'||(SELECT status FROM opt.decision WHERE campaign_id='re500' AND action='bid' ORDER BY id DESC LIMIT 1), '0:shadow');
+-- проверки при выдаче и условия решения
+UPDATE opt.campaign_cfg SET mode='auto', min_bid=0.09, bid_since=current_date-3 WHERE campaign_id='re500';
+INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,old_weight,new_weight,status) VALUES ('re500','campaign','bid','bid','cpc',0.08,0.07,'queued');
+CREATE TEMP TABLE c AS SELECT * FROM opt.claim_calls(100,'reacheffect');
+SELECT t.eq('ниже минимума сети не выдаётся', (SELECT count(*) FROM c)||':'||(SELECT status||':'||coalesce(api_response->>'why','-') FROM opt.decision WHERE campaign_id='re500' AND new_weight=0.07 AND status<>'shadow'), '0:expired:ниже минимума сети 0.09');
+UPDATE opt.campaign_cfg SET min_bid=0.001, max_cpm=NULL WHERE campaign_id='re500';
+SELECT t.eq('без потолка ставку не трогаем', opt.cpc_bids('re500'), 'CPC: ставки не меняю: потолок REACHEFFECT_MAX_CPC не задан.');
+UPDATE opt.campaign_cfg SET max_cpm=0.3, net_cpm=0.15 WHERE campaign_id='re500';
+SELECT t.eq('ставку в кабинете сменили: ждём чтения', opt.cpc_bids('re500'), 'CPC: ставку кампании не меняю: в кабинете $0.15, база $0.08. Ставку сменили вручную, считаю от неё со следующих суток.');
+UPDATE opt.campaign_cfg SET net_cpm=0.08, cpc_min_campaign_clicks=5000 WHERE campaign_id='re500';
+SELECT t.eq('без минимума данных ставку не трогаем', opt.cpc_bids('re500'), 'CPC: ставки не меняю: кликов кампании за 14 суток 1200, нужно 5000.');
+UPDATE opt.campaign_cfg SET cpc_min_campaign_clicks=200, paused_at=now() WHERE campaign_id='re500';
+SELECT t.eq('остановленная кампания: без решения', opt.cpc_bids('re500'), NULL::text);
+UPDATE opt.campaign_cfg SET paused_at=NULL, max_cpm=0.06 WHERE campaign_id='re500'; SELECT opt.enforce_cap('re500');
+SELECT t.eq('потолок MAX_CPC снижен: опускаем ставку сразу', (SELECT count(*) FROM opt.decision WHERE campaign_id='re500' AND rule='cap')||':'||(SELECT count(*) FROM opt.outbox WHERE dedupe_key LIKE 'cap:re500:0.06:%' AND body LIKE '%потолок REACHEFFECT_MAX_CPC теперь $0.06, опускаю ставку с $0.08%'), '1:1');
+SELECT t.eq('после снижения потолка сегодня ставку не трогаем', opt.cpc_bids('re500'), 'CPC: ставку кампании не меняю: сегодня её уже опустили до потолка MAX_CPC.');
+-- суточный расчёт
+UPDATE opt.campaign_cfg SET max_cpm=0.3, last_day_done=NULL, quality_through=current_date-1, events_loaded_at=now(), spend_loaded_at=now(), kill_floor=1e9, created_at=now()-interval '30 days' WHERE campaign_id='re500';
+SELECT t.bg('re500');
+SELECT t.eq('суточный расчёт с CPC-решением', opt.daily_run('re500')->>'status', 'done');
+SELECT t.eq('отчёт называет CPC-решение', (SELECT body LIKE E'%\nCPC: ставку кампании не меняю: сегодня её уже опустили до потолка MAX_CPC.%' FROM opt.outbox WHERE dedupe_key='run:re500:'||current_date), true);
+
+-- ===== Kadam: карточка, клики, ставки площадок из отчёта
+SELECT opt.load_kd_campaign('kd777','{"success":true,"data":{"id":777,"name":"Media-KDM-push-us-mob","cpType":0,"status":10,"dayMoneyLimit":25,"bids":[{"bid":0.0015,"leadCost":0,"countries":[1]}]}}','UTC');
+SELECT t.eq('Kadam: модель и имя из карточки', (SELECT net_pay_model||'/'||net_name||'/'||net_tz||'/'||day_limit::text FROM opt.campaign_cfg WHERE campaign_id='kd777'), 'CPC/Media-KDM-push-us-mob/UTC/25');
+SELECT t.eq('чужая единица ставки: предупреждение называет BASE_CPC и «за клик»', (SELECT count(*) FROM opt.outbox WHERE dedupe_key='cost:kd777:0.0015' AND body LIKE '%отличается от KADAM_BASE_CPC 0.05 за клик.%'), 1::bigint);
+SELECT opt.sync_config(:'cfg');
+SELECT t.eq('Kadam CPC: свои ставка, потолок и минимум', (SELECT base_cpm::text||'/'||max_cpm::text||'/'||min_bid::text||'/'||net_cpm::text||'/'||target_msg::text||'/'||opt.lead_target('kd777')::text FROM opt.campaign_cfg WHERE campaign_id='kd777'), '0.0015/0.002/0.0001/0.0015/1.5/2');
+SELECT t.eq('Kadam остаётся сетью без записи для отключений зон', opt.net_writable('kadam'), false);
+SELECT opt.load_kd_spend('kd777',(now() AT TIME ZONE 'UTC')::date-1,'{"success":true,"data":{"rows":[
+ {"macrosId":"101","views":"5000","clicks":"120","CPC":"0.0015","spending":"0.18","isInBlackList":false,"hasBid":false,"bid":null},
+ {"macrosId":"102","views":"8000","clicks":"200","CPC":"0.002","spending":"0.4","isInBlackList":false,"hasBid":true,"bid":"0.002"},
+ {"macrosId":"103","views":"9000","clicks":"300","CPC":"0.0015","spending":"0.45","isInBlackList":false,"hasBid":true,"bid":"x1.5"},
+ {"macrosId":"104","views":"2000","clicks":"50","CPC":"0.003","spending":"0.15","isInBlackList":false,"hasBid":true,"bid":0.003},
+ {"macrosId":"105","views":"500","clicks":"10","CPC":"0.0015","spending":"0.015","isInBlackList":false,"hasBid":false,"bid":"0"},
+ {"macrosId":"106","views":"3000","clicks":"60","CPC":"0.002","spending":"0.12","isInBlackList":false,"hasBid":false},
+ {"macrosId":"107","views":"200000","clicks":"8000","CPC":"0.0015","spending":"12","isInBlackList":false,"hasBid":false},
+ {"macrosId":"108","views":"1000","clicks":"40","CPC":"0.0015","spending":"0.06","isInBlackList":false,"hasBid":false},
+ {"macrosId":"109","views":"800","clicks":"30","CPC":"0.0015","spending":"0.05","isInBlackList":true,"hasBid":false}
+],"isHasNextPage":false}}');
+SELECT t.eq('клики площадок записаны', (SELECT string_agg(zone_id||':'||clicks, ' ' ORDER BY zone_id::int) FROM opt.zone_spend WHERE campaign_id='kd777' AND stat_date=(now() AT TIME ZONE 'UTC')::date-1), '101:120 102:200 103:300 104:50 105:10 106:60 107:8000 108:40 109:30');
+SELECT t.eq('ставки площадок из отчёта: своя, множитель, нет ставки', (SELECT string_agg(zone_id||'='||bid_mode||'/'||coalesce(coeff_raw::text,'-')||'/'||enabled::text, ' ' ORDER BY zone_id::int) FROM opt.zone_net WHERE campaign_id='kd777'), '101=cpc/-/true 102=cpc/0.002/true 103=cpcx/-/true 104=cpc/0.003/true 105=cpc/-/true 106=cpc/-/true 107=cpc/-/true 108=cpc/-/true 109=cpc/-/false');
+INSERT INTO opt.click SELECT 'kd777/102/'||g,'kd777','102',now()-interval '1 day' FROM generate_series(1,10) g;
+INSERT INTO opt.event(subid,type,happened_at) SELECT 'kd777/102/'||g,'message',now()-interval '1 day' FROM generate_series(1,10) g;
+INSERT INTO opt.click SELECT 'kd777/106/'||g,'kd777','106',now()-interval '1 day' FROM generate_series(1,30) g;
+INSERT INTO opt.event(subid,type,happened_at) SELECT 'kd777/106/'||g,'message',now()-interval '1 day' FROM generate_series(1,30) g;
+SELECT t.eq('база по зонам одной выборкой', (SELECT string_agg(zone_id||':'||clicks::int||'/'||leads::int, ' ' ORDER BY zone_id::int) FROM opt.cpc_zone_basis('kd777') WHERE zone_id IN ('101','102','106','109')), '101:120/0 102:200/10 106:60/30 109:30/0');
+
+-- ===== Kadam: решения по площадкам
+SELECT t.eq('решения по площадкам: шаг, потолок, сглаживание к кампании', opt.cpc_bids('kd777'), 'CPC: ставки площадок — поднять 2, снизить 2, без изменения 1. Ставка кампании $0.0015, CR кампании 0.51% (кликов 8810, рег. 40), цель лида $2.00, потолок $0.0020.');
+SELECT t.eq('записи решений: множитель, мало кликов и чёрный список не тронуты', (SELECT string_agg(unit_id||':'||old_weight::text||'→'||new_weight::text||':'||status, ' ' ORDER BY unit_id::int) FROM opt.decision WHERE campaign_id='kd777' AND action='site_bid'), '101:0.0015→0.0018:queued 104:0.003→0.002:queued 106:0.0015→0.0018:queued 107:0.0015→0.0012:queued');
+CREATE TEMP TABLE k AS SELECT * FROM opt.kd_claim(40);
+SELECT t.eq('очередь Kadam: строка на площадку, ставка текстом, окно чтения 30 суток', (SELECT string_agg(campaign_id||':'||net_id||':'||zone_id||':'||bid||':'||(day_to-day_from)::text||':'||day_to::text, ' | ' ORDER BY zone_id::int) FROM k), 'kd777:777:101:0.0018:30:'||(now() AT TIME ZONE 'UTC')::date||' | kd777:777:104:0.002:30:'||(now() AT TIME ZONE 'UTC')::date||' | kd777:777:106:0.0018:30:'||(now() AT TIME ZONE 'UTC')::date||' | kd777:777:107:0.0012:30:'||(now() AT TIME ZONE 'UTC')::date);
+SELECT t.eq('повторно не выдаётся, пока отправка идёт', (SELECT count(*) FROM opt.kd_claim(40)), 0::bigint);
+SELECT t.eq('запись подтверждена чтением', opt.kd_finish((SELECT decision_id FROM k WHERE zone_id='101'),200,'{"success":true,"data":{"updatedCount":1}}','{"success":true,"data":{"rows":[{"macrosId":"101","hasBid":true,"bid":"0.0018"}]}}'), 'applied');
+SELECT t.eq('снимок ставки площадки обновлён', (SELECT bid_mode||'/'||coeff_raw::text||'/'||enabled::text FROM opt.zone_net WHERE campaign_id='kd777' AND zone_id='101'), 'cpc/0.0018/true');
+SELECT t.eq('числовая ставка в отчёте тоже читается', opt.kd_finish((SELECT decision_id FROM k WHERE zone_id='106'),200,'{"success":true}','{"success":true,"data":{"rows":[{"macrosId":"106","hasBid":true,"bid":0.0018}]}}'), 'applied');
+SELECT t.eq('сеть не подтвердила: повтор', opt.kd_finish((SELECT decision_id FROM k WHERE zone_id='104'),200,'{"success":true}','{"success":true,"data":{"rows":[{"macrosId":"104","hasBid":true,"bid":"0.003"}]}}'), 'retry: ставка площадки в Kadam 0.003, ожидалась 0.002');
+SELECT t.eq('зона без ставки после записи: повтор', opt.kd_finish((SELECT decision_id FROM k WHERE zone_id='107'),200,'{"success":true}','{"success":true,"data":{"rows":[{"macrosId":"107","hasBid":false}]}}'), 'retry: ставка площадки в Kadam не прочитана, ожидалась 0.0012');
+SELECT t.eq('повторное завершение уже применённого', opt.kd_finish((SELECT decision_id FROM k WHERE zone_id='106'),200,'{"success":true}',NULL), 'not_sending');
+UPDATE opt.decision SET claimed_at=now()-interval '10 minutes', attempts=2 WHERE campaign_id='kd777' AND status='queued';
+TRUNCATE k; INSERT INTO k SELECT * FROM opt.kd_claim(40);
+SELECT t.eq('снова в очереди с третьей попыткой', (SELECT string_agg(k.zone_id||':'||d.attempts::text, ' ' ORDER BY k.zone_id::int) FROM k JOIN opt.decision d ON d.id=k.decision_id), '104:3 107:3');
+SELECT t.eq('третья неудача: решение провалено', opt.kd_finish((SELECT decision_id FROM k WHERE zone_id='104'),200,'{"success":false,"msg":"bid too low"}','{"success":true,"data":{"rows":[]}}'), 'retry: Kadam не принял ставку: {"msg": "bid too low", "success": false}');
+SELECT t.eq('после трёх попыток: failed', (SELECT status FROM opt.decision WHERE campaign_id='kd777' AND unit_id='104' AND action='site_bid'), 'failed');
+SELECT t.eq('HTTP-ошибка считается неудачей', opt.kd_finish((SELECT decision_id FROM k WHERE zone_id='107'),503,NULL,NULL), 'retry: HTTP 503');
+SELECT t.eq('в очереди ничего нет', (SELECT count(*) FROM opt.kd_claim(40)), 0::bigint);
+
+-- ===== закрепление после ручных правок: наши ставки не ручные
+INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,old_weight,new_weight,status,applied_at) VALUES ('kd777','zone','102','site_bid','cpc',0.002,0.0024,'applied',now()-interval '2 hours');
+UPDATE opt.zone_net SET coeff_raw=0.0024, bid_mode='cpc', seen_at=now() WHERE campaign_id='kd777' AND zone_id='102';
+SELECT t.eq('чёрный список сети закрепляется, свои ставки площадок — нет', (SELECT coalesce(string_agg(l, ' '),'-') FROM opt.lock_manual('kd777') l(l)), '109');
+UPDATE opt.zone_net SET coeff_raw=0.0025, seen_at=now() WHERE campaign_id='kd777' AND zone_id='102';
+SELECT opt.lock_manual('kd777');
+SELECT t.eq('ставку площадки сменил человек: площадка закреплена', (SELECT lock_reason FROM opt.zone_state WHERE campaign_id='kd777' AND zone_id='102'), 'manual');
+
+-- ===== проверки при выдаче очереди Kadam
+INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,old_weight,new_weight,status) VALUES ('kd777','zone','101','site_bid','cpc',0.0018,0.002,'queued');
+SELECT t.eq('предохранитель после трёх ошибок держит очередь', (SELECT count(*) FROM opt.kd_claim(40))||':'||(SELECT breaker_until > now() AND EXISTS (SELECT 1 FROM opt.outbox WHERE dedupe_key LIKE 'breaker:kd777:%' AND body LIKE '%3 ошибки записи ставок подряд%') FROM opt.campaign_cfg WHERE campaign_id='kd777'), '0:true');
+UPDATE opt.campaign_cfg SET breaker_until=NULL WHERE campaign_id='kd777';
+TRUNCATE k; INSERT INTO k SELECT * FROM opt.kd_claim(40);
+SELECT t.eq('предохранитель снят: решение выдано', (SELECT string_agg(zone_id||':'||bid, ' ') FROM k), '101:0.002');
+INSERT INTO opt.zone_state(campaign_id,zone_id,locked,lock_reason) VALUES ('kd777','106',true,'вручную');
+INSERT INTO opt.zone_net(campaign_id,zone_id,enabled,coeff_raw,bid_mode) VALUES ('kd777','110',false,NULL,'cpc');
+SELECT t.sb('110',0.0015,0.0018);
+SELECT t.sb('106',0.0018,0.002); SELECT t.eq('закреплённая площадка не трогается', t.why('106'), '0:expired:площадка закреплена: вручную');
+UPDATE opt.campaign_cfg SET mode='shadow' WHERE campaign_id='kd777';
+SELECT t.sb('107',0.0015,0.0012); SELECT t.eq('shadow: в Kadam ничего не пишется', t.why('107'), '0:expired:режим уже не auto');
+UPDATE opt.campaign_cfg SET mode='auto', max_cpm=NULL WHERE campaign_id='kd777';
+SELECT t.sb('105',0.0015,0.0018); SELECT t.eq('потолок убран', t.why('105'), '0:expired:потолок KADAM_MAX_CPC убран');
+UPDATE opt.campaign_cfg SET max_cpm=0.0015 WHERE campaign_id='kd777';
+SELECT t.sb('105',0.0015,0.0018); SELECT t.eq('выше потолка', t.why('105'), '0:expired:выше потолка KADAM_MAX_CPC 0.0015');
+UPDATE opt.campaign_cfg SET max_cpm=0.002, min_bid=0.005 WHERE campaign_id='kd777';
+SELECT t.sb('105',0.0015,0.0018); SELECT t.eq('ниже минимума сети', t.why('105'), '0:expired:ниже минимума сети 0.005');
+UPDATE opt.campaign_cfg SET min_bid=0.0001, day_limit=NULL WHERE campaign_id='kd777';
+SELECT t.sb('105',0.0015,0.0018); SELECT t.eq('без дневного лимита ставку не поднимаем', t.why('105'), '0:expired:дневного лимита в кабинете нет');
+SELECT t.sb('108',0.0015,0.0012); SELECT t.eq('снижение безопасно и без лимита', (SELECT string_agg(zone_id||':'||bid, ' ') FROM opt.kd_claim(40)), '108:0.0012');
+SELECT t.eq('запись прошла, но ставку уже сменил человек: не спорим', opt.kd_finish((SELECT id FROM opt.decision WHERE campaign_id='kd777' AND unit_id='108' AND status='sending'),200,'{"success":true}','{"success":true,"data":{"rows":[{"macrosId":"108","hasBid":true,"bid":"0.005"}]}}'), 'expired: ставку площадки сменил человек: в Kadam 0.005');
+UPDATE opt.campaign_cfg SET day_limit=25 WHERE campaign_id='kd777';
+SELECT t.eq('площадка в чёрном списке сети', t.why('110'), '0:expired:площадка в чёрном списке сети');
+SELECT t.sb('abc',0.0015,0.0018); SELECT t.eq('номер площадки не число', t.why('abc'), '0:expired:номер площадки не число');
+SELECT t.sb('107',0.0015,0.0018); UPDATE opt.decision SET created_at=now()-interval '2 days' WHERE campaign_id='kd777' AND unit_id='107' AND status='queued';
+SELECT t.eq('вчерашнее решение', t.why('107'), '0:expired:решение вчерашнее');
+SELECT t.sb('105',0.0015,0.0018); UPDATE opt.zone_net SET coeff_raw=0.0017, bid_mode='cpc', seen_at=now() WHERE campaign_id='kd777' AND zone_id='105';
+SELECT t.eq('снимок показал чужую ставку: не затираем', t.why('105'), '0:expired:ставку площадки сменил человек: в кабинете 0.0017, решение исходило из 0.0015');
+INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,old_weight,new_weight,status,attempts,claimed_at) VALUES ('kd777','zone','105','site_bid','cpc',0.0017,0.0018,'queued',1,now()-interval '10 minutes');
+UPDATE opt.zone_net SET coeff_raw=0.0018, seen_at=now() WHERE campaign_id='kd777' AND zone_id='105';
+CREATE TEMP TABLE c2 AS SELECT * FROM opt.kd_claim(40);
+SELECT t.eq('прошлая попытка дошла: считается применённой', (SELECT count(*) FROM c2)||':'||(SELECT status||':'||coalesce(api_response->>'why','-') FROM opt.decision WHERE campaign_id='kd777' AND unit_id='105' AND attempts=1 AND action='site_bid'), '0:applied:ставка уже в кабинете');
+
+-- ===== суточный расчёт Kadam
+UPDATE opt.campaign_cfg SET max_cpm=0.002, min_bid=0.0001, last_day_done=NULL, quality_through=current_date-1, events_loaded_at=now(), spend_loaded_at=now(), kill_floor=1e9, created_at=now()-interval '30 days' WHERE campaign_id='kd777';
+SELECT t.bg('kd777');
+SELECT t.eq('суточный расчёт Kadam', opt.daily_run('kd777')->>'status', 'done');
+SELECT t.eq('отчёт Kadam: ставки площадок и честная пометка', (SELECT body LIKE E'%\nCPC: ставки площадок%' AND body LIKE E'%\n[Kadam: отключение и возврат зон автопилот не выполняет (только запись); ставки площадок при оплате за клик применяются]%' FROM opt.outbox WHERE dedupe_key='run:kd777:'||current_date), true);
+SELECT t.eq('Kadam в auto не получает общую пометку «только запись»', (SELECT NOT body LIKE E'%\n[только запись: автопилот не меняет настройки этой сети, решения не выполняются]%' FROM opt.outbox WHERE dedupe_key='run:kd777:'||current_date), true);
+-- второй расчёт за те же сутки: отчёт с тем же ключом не затирает первый, поэтому убираем его
+DELETE FROM opt.outbox WHERE dedupe_key LIKE 'run:kd777:%';
+UPDATE opt.campaign_cfg SET mode='shadow', last_day_done=NULL WHERE campaign_id='kd777';
+SELECT t.eq('суточный расчёт Kadam в shadow', opt.daily_run('kd777')->>'status', 'done');
+SELECT t.eq('отчёт Kadam в shadow', (SELECT body LIKE E'%\n[shadow] CPC: ставки площадок%' AND body LIKE E'%\n[Kadam: отключение и возврат зон автопилот не выполняет (только запись), ставки площадок при оплате за клик тоже только записываются]%' FROM opt.outbox WHERE dedupe_key='run:kd777:'||current_date), true);
+SELECT t.eq('в shadow очередь Kadam пуста', (SELECT count(*) FROM opt.kd_claim(40)), 0::bigint);
+
+-- ===== Kadam CPM: всё по-старому
+SELECT opt.load_kd_campaign('kd888','{"data":{"id":888,"name":"Media-KDM-cpm-ru","cpType":2,"status":10,"dayMoneyLimit":25,"bids":[{"bid":0.05,"countries":[1]}]}}','UTC');
+SELECT opt.sync_config(:'cfg');
+SELECT t.eq('Kadam CPM: модель и CPM-переменные', (SELECT net_pay_model||'/'||base_cpm::text||'/'||max_cpm::text||'/'||coalesce(min_bid::text,'-') FROM opt.campaign_cfg WHERE campaign_id='kd888'), 'CPM/0.05/0.2/-');
+SELECT opt.load_kd_spend('kd888',(now() AT TIME ZONE 'UTC')::date-1,'{"data":{"rows":[{"macrosId":"501","views":"10000","clicks":"20","CPM":"1.5","hasBid":true,"bid":"0.7"}]}}');
+SELECT t.eq('Kadam CPM: единицы площадки прежние, клики записаны', (SELECT n.bid_mode||'/'||n.coeff_raw::text||'/'||s.clicks FROM opt.zone_net n JOIN opt.zone_spend s USING (campaign_id, zone_id) WHERE n.campaign_id='kd888' AND n.zone_id='501'), 'percent/1/20');
+INSERT INTO opt.decision(campaign_id,level,unit_id,action,rule,old_weight,new_weight,status,applied_at) VALUES ('kd888','campaign','bid','bid','ramp',0.04,0.05,'applied',now()-interval '1 day');
+UPDATE opt.campaign_cfg SET max_cpm=0.03 WHERE campaign_id='kd888'; SELECT opt.enforce_cap('kd888');
+SELECT t.eq('Kadam CPM: CPC-решений нет, ставку кампании не опускаем', (SELECT count(*) FROM opt.decision WHERE campaign_id='kd888' AND rule='cap')::text||'/'||(opt.cpc_bids('kd888') IS NULL)::text, '0/true');
