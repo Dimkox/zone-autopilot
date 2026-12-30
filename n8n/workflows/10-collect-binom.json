@@ -579,7 +579,7 @@
               "neverError": true
             }
           },
-          "proxy": "={{ ($env.BINOM_PROXY || '').trim() }"
+          "proxy": "={{ ($env.BINOM_PROXY || '').trim() }}"
         }
       },
       "credentials": {

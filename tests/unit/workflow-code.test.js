@@ -316,6 +316,29 @@ test('Binom: запрос зоны лида идёт через прокси и 
   assert.deepEqual([next('Поставить зона'), next('Зона не нужна')], [[['Записать события']], [['Записать события']]]);
   assert.equal(node(wf, 'zaBinom-ifzone').alwaysOutputData, undefined, 'у пустой ветки IF нет элемента: без поиска запроса зоны не будет');
   assert.equal(node(wf, 'zaBinom-ifzone').parameters.conditions.conditions[0].leftValue, '={{ $json.lookup === true }}');
+  const binomHttp = wf.nodes.filter(n => n.type === 'n8n-nodes-base.httpRequest');
+  for (const n of binomHttp) {
+    assert.equal(n.parameters.options.proxy, "={{ ($env.BINOM_PROXY || '').trim() }}", n.name);
+    assert.equal(n.credentials.httpHeaderAuth.name, 'Binom API', n.name);
+  }
+  assert.equal(node(wf, 'zaBinom-zone').parameters.url, node(wf, 'zaBinom-visits').parameters.url, 'зона лида читается тем же отчётом campaign');
+});
+
+// 30.12.2026 узел с незакрытым выражением в параметре остановил сборщик на сервере: n8n не вычислил параметр.
+test('во всех воркфлоу у каждого выражения в параметрах есть закрывающие скобки', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const dir = path.join(__dirname, '../../n8n/workflows');
+  const strings = v => typeof v === 'string' ? [v] : Array.isArray(v) ? v.flatMap(strings) : v && typeof v === 'object' ? Object.values(v).flatMap(strings) : [];
+  const bad = [];
+  for (const name of fs.readdirSync(dir).filter(n => n.endsWith('.json'))) {
+    for (const n of workflow(name).nodes) {
+      for (const s of strings(n.parameters || {})) {
+        if ((s.match(/\{\{/g) || []).length !== (s.match(/\}\}/g) || []).length) bad.push(`${name} / ${n.name}: ${s.slice(0, 80)}`);
+      }
+    }
+  }
+  assert.deepEqual(bad, []);
 });
 
 // Параметры узлов Postgres заданы выражениями n8n. Здесь вычисляется код внутри {{ }}: ошибка в нём на сервере
