@@ -42,7 +42,7 @@
         "operation": "executeQuery",
         "query": "SELECT opt.sync_config($1::jsonb) AS campaigns",
         "options": {
-          "queryReplacement": "={{ [JSON.stringify({campaign_ids: $env.YOUTARGET_CAMPAIGN_IDS, re_campaign_ids: $env.REACHEFFECT_CAMPAIGN_IDS, ts_campaign_ids: $env.TRAFFICSTARS_CAMPAIGN_IDS, kd_campaign_ids: $env.KADAM_CAMPAIGN_IDS, rm_campaign_ids: $env.REMOBY_CAMPAIGN_IDS, campaign_traffic_type: $env.CAMPAIGN_TRAFFIC_TYPE || '', mode: $env.OPTIMIZER_MODE, target_lead: $env.TARGET_LEAD, target_qual: $env.TARGET_QUAL, target_cac: $env.TARGET_CAC, max_cac: $env.MAX_CAC, base_cpm: $env.BASE_CPM, max_cpm: $env.MAX_CPM, re_base_cpm: $env.REACHEFFECT_BASE_CPM, re_max_cpm: $env.REACHEFFECT_MAX_CPM, ts_base_cpm: $env.TRAFFICSTARS_BASE_CPM, ts_max_cpm: $env.TRAFFICSTARS_MAX_CPM, kd_base_cpm: $env.KADAM_BASE_CPM, kd_max_cpm: $env.KADAM_MAX_CPM, rm_base_cpm: $env.REMOBY_BASE_CPM, rm_max_cpm: $env.REMOBY_MAX_CPM, holdout_percent: $env.HOLDOUT_PERCENT, campaign_targets: $env.CAMPAIGN_TARGETS})] }}"
+          "queryReplacement": "={{ [JSON.stringify({campaign_ids: $env.YOUTARGET_CAMPAIGN_IDS, re_campaign_ids: $env.REACHEFFECT_CAMPAIGN_IDS, ts_campaign_ids: $env.TRAFFICSTARS_CAMPAIGN_IDS, kd_campaign_ids: $env.KADAM_CAMPAIGN_IDS, rm_campaign_ids: $env.REMOBY_CAMPAIGN_IDS, campaign_traffic_type: $env.CAMPAIGN_TRAFFIC_TYPE || '', mode: $env.OPTIMIZER_MODE, target_lead: $env.TARGET_LEAD, target_qual: $env.TARGET_QUAL, target_cac: $env.TARGET_CAC, max_cac: $env.MAX_CAC, base_cpm: $env.BASE_CPM, max_cpm: $env.MAX_CPM, re_base_cpm: $env.REACHEFFECT_BASE_CPM, re_max_cpm: $env.REACHEFFECT_MAX_CPM, ts_base_cpm: $env.TRAFFICSTARS_BASE_CPM, ts_max_cpm: $env.TRAFFICSTARS_MAX_CPM, kd_base_cpm: $env.KADAM_BASE_CPM, kd_max_cpm: $env.KADAM_MAX_CPM, rm_base_cpm: $env.REMOBY_BASE_CPM, rm_max_cpm: $env.REMOBY_MAX_CPM, re_base_cpc: $env.REACHEFFECT_BASE_CPC, re_max_cpc: $env.REACHEFFECT_MAX_CPC, kd_base_cpc: $env.KADAM_BASE_CPC, kd_max_cpc: $env.KADAM_MAX_CPC, kd_min_cpc: $env.KADAM_MIN_CPC, holdout_percent: $env.HOLDOUT_PERCENT, campaign_targets: $env.CAMPAIGN_TARGETS})] }}"
         }
       },
       "credentials": {
@@ -424,9 +424,9 @@
       "typeVersion": 2.6,
       "parameters": {
         "operation": "executeQuery",
-        "query": "SELECT opt.load_re_campaign($1, $2::jsonb, $3::jsonb), opt.mark_spend_loaded($1), (SELECT filter_id FROM opt.campaign_cfg WHERE campaign_id=$1) AS filter_id",
+        "query": "SELECT opt.load_re_campaign($1, $2::jsonb, $3::jsonb), opt.load_re_min_bid($1, CASE WHEN $4::boolean THEN $5::jsonb ELSE '{}' END),\n       CASE WHEN $4::boolean THEN NULL ELSE opt.notify('warn','rebmin:'||$1||':'||current_date,\n         format('Кампания %s: ReachEffect не отдал минимальную ставку (%s). Ставку за клик считаю без минимума сети, минимум остаётся прежним.', $1, left($6, 200))) END,\n       opt.mark_spend_loaded($1), (SELECT filter_id FROM opt.campaign_cfg WHERE campaign_id=$1) AS filter_id",
         "options": {
-          "queryReplacement": "={{ [$('Кампании').item.json.campaign_id, JSON.stringify($('Карточка кампании').item.json), JSON.stringify($json)] }}"
+          "queryReplacement": "={{ [$('Кампании').item.json.campaign_id, JSON.stringify($('Карточка кампании').item.json), JSON.stringify($('Объявления и ставки').item.json), $('Минимальная ставка').item.json.ok, JSON.stringify($('Минимальная ставка').item.json.body ?? {}), String($('Минимальная ставка').item.json.error ?? '')] }}"
         }
       },
       "credentials": {
@@ -543,14 +543,27 @@
       "type": "n8n-nodes-base.stickyNote",
       "typeVersion": 1,
       "parameters": {
-        "content": "## Сбор из ReachEffect\nПоказы и расход по источникам {subid} за сегодня и 3 прошлых дня (в первый раз за 30 дней), карточка кампании, ставки объявлений, дневной бюджет, чёрный список автопилота. Источник в этом списке считается отключённым.\nЕсли REACHEFFECT_CAMPAIGN_IDS пуст, воркфлоу ничего не запрашивает.\nСеть разрешает 60 запросов в минуту, поэтому между запросами пауза 1,1 с.",
+        "content": "## Сбор из ReachEffect\nПоказы и расход по источникам {subid} за сегодня и 3 прошлых дня (в первый раз за 30 дней), карточка кампании, ставки объявлений, дневной бюджет, чёрный список автопилота. Источник в этом списке считается отключённым.\nЕсли REACHEFFECT_CAMPAIGN_IDS пуст, воркфлоу ничего не запрашивает.\nСеть разрешает 60 запросов в минуту, поэтому между запросами пауза 1,1 с.\nМинимальная ставка кампании (GET /campaigns/ron/{id}/min-bid): ниже неё сеть ставку не принимает.\nДля кампании с оплатой за клик (selling_type 0) автопилот ведёт ставку кампании по целевой цене лида: REACHEFFECT_BASE_CPC, REACHEFFECT_MAX_CPC.",
         "width": 560,
-        "height": 260
+        "height": 320
       },
       "id": "32992438-0000-4000-8000-000000000017",
       "position": [
         0,
         40
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Только чтение: GET /campaigns/ron/{id}/min-bid — минимальная ставка кампании, ответ вида {\"campaigns\":\"0.001000\"} (спецификация API от 30.12.2026).\n// Ниже минимума сеть ставку не примет: по нему ограничивается ставка за клик (opt.cpc_plan).\n// Непрочитанный минимум — не ошибка загрузки: остаётся прежний, SQL предупреждает об этом раз в сутки.\n// Пауза 1,1 с перед запросом (сеть разрешает 60 запросов в минуту). Сетевая ошибка, 429 и 5xx: до трёх попыток с паузой.\nconst base = ($env.REACHEFFECT_API_URL || 'https://panel.reacheffect.com/api/v1').replace(/\\/+$/, '');\nconst key = ($env.REACHEFFECT_API_KEY || '').trim();\nconst headers = { Authorization: 'Bearer ' + key, Accept: 'application/json' };\nconst sleep = ms => new Promise(r => setTimeout(r, ms));\nconst out = [];\nconst ads = $input.all();\nfor (let i = 0; i < ads.length; i++) {\n  // на кампанию один элемент: объявления и карточка идут в том же порядке, что и список кампаний\n  const net_id = $('Кампании').all()[i].json.net_id;\n  let ok = false, body = null, error = null;\n  for (let attempt = 1; attempt <= 3 && !ok; attempt++) {\n    await sleep(1100);\n    try {\n      const resp = await this.helpers.httpRequest({ method: 'GET', url: base + '/campaigns/ron/' + net_id + '/min-bid', headers, json: true, timeout: 30000, returnFullResponse: true, ignoreHttpStatusErrors: true });\n      if ((resp.statusCode === 429 || resp.statusCode >= 500) && attempt < 3) { error = 'HTTP ' + resp.statusCode; await sleep(1000 * attempt); continue; }\n      if (resp.statusCode < 200 || resp.statusCode > 299) { error = 'HTTP ' + resp.statusCode; break; }\n      if (!resp.body || typeof resp.body !== 'object') { error = 'ответ не JSON'; break; }\n      ok = true; body = resp.body;\n    } catch (e) {\n      error = String(e && e.message || e).slice(0, 200);\n      await sleep(1000 * attempt);\n    }\n  }\n  out.push({ json: { ok, body: ok ? body : {}, error: ok ? null : error } });\n}\nreturn out;\n"
+      },
+      "id": "re-min-bid",
+      "name": "Минимальная ставка",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2420,
+        480
       ]
     }
   ],
@@ -691,7 +704,7 @@
       "main": [
         [
           {
-            "node": "Загрузка завершена",
+            "node": "Минимальная ставка",
             "type": "main",
             "index": 0
           }
@@ -725,6 +738,17 @@
         [
           {
             "node": "Записать список",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Минимальная ставка": {
+      "main": [
+        [
+          {
+            "node": "Загрузка завершена",
             "type": "main",
             "index": 0
           }
