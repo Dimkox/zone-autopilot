@@ -232,6 +232,132 @@ test('Binom: ответ без журнала останавливает заг�
   await assert.rejects(binom([{ click_id: 'c1' }, { click_id: 'c2' }]), /нет статуса/);
 });
 
+test('Binom: в строке лида остаётся номер кампании Binom — по нему ищется зона', async () => {
+  const r = await binom([{ id: 'dcq1', campaign: '-1930-trs-preroll-uk-mob-ios (id:1930)', traffic_source: 'TrafficStars_9 (id:29)', clicked_at: '2026-12-30 01:05:07', conversed_at: '2026-12-30 01:09:00', status: 'reg', payout: null, offer: 'x', geo: 'UK' }]);
+  assert.deepEqual(r.out[0].json.rows.map(x => [x.conversion_id, x.sub_id, x.status, x.click_datetime, x.binom_campaign_id, x.token_1, x.token_2]),
+    [['dcq1', 'dcq1', 'reg', '2026-12-30 01:05:07', '1930', '', '']]);
+});
+
+// ===== Binom: зона лида и сутки отчёта =====
+// Журнал конверсий Binom не отдаёт зону клика. Сборщик берёт её из отчёта кампании по зонам за три секунды вокруг клика:
+// зона присваивается, если в отчёте ровно одна зона с лидом. Иначе зона остаётся пустой до следующего запуска.
+const binomLeads = [
+  { conversion_id: 'a', sub_id: 's1', status: 'reg', click_datetime: '2026-12-30 00:59:26', binom_campaign_id: '1929', token_1: '', token_2: 'ts1723362' },
+  { conversion_id: 'b', sub_id: 's2', status: 'reg', click_datetime: '2026-12-30 00:52:38', binom_campaign_id: '1855', token_1: '590', token_2: 'ts1723313' },
+  { conversion_id: 'c', sub_id: 's3', status: 'reg', click_datetime: '2026-12-30 00:59:59', binom_campaign_id: '1933', token_1: '', token_2: 'kd985197' },
+  { conversion_id: 'd', sub_id: 's4', status: 'reg', click_datetime: '2026-12-30 01:34:16', binom_campaign_id: '1931', token_1: '', token_2: 'ts1723364' },
+  { conversion_id: 'e', sub_id: 's5', status: 'reg', click_datetime: '2026-12-30T01:34:16', binom_campaign_id: '1931', token_1: '', token_2: 'ts1723364' },
+];
+const needZone = (subids, rows, env = {}) => run(node(workflow('10-collect-binom.json'), 'zaBinom-needzone').parameters.jsCode,
+  { items: [{ json: { subids } }], env: { ...binomEnv, ...env }, nodes: { 'Нормализовать конверсии': [{ json: { rows } }] } });
+
+test('Binom: отчёт за секунды клика готовится для лидов без зоны в ответе и в базе', async () => {
+  const r = await needZone(['s4'], binomLeads);
+  assert.deepEqual(r.out.map(x => x.json), [
+    { lookup: true, i: 0, sub_id: 's1', binom_campaign_id: '1929', zone_token: 'token_1', from: '2026-12-30 00:59:25', to: '2026-12-30 00:59:27' },
+    { lookup: true, i: 2, sub_id: 's3', binom_campaign_id: '1933', zone_token: 'token_1', from: '2026-12-30 00:59:58', to: '2026-12-30 01:00:00' },
+  ]);
+});
+
+test('Binom: токен зоны для Kadam и Remoby берётся свой, как в отчёте по зонам', async () => {
+  const lead = (sub, net, camp) => ({ conversion_id: sub, sub_id: sub, status: 'reg', click_datetime: '2026-12-30 10:00:00', binom_campaign_id: camp, token_1: '', token_2: net });
+  const r = await needZone([], [lead('k1', 'kd985197', '1933'), lead('r1', 'rm100', '1940')], { KADAM_BINOM_ZONE_TOKEN: 'token_7', REMOBY_BINOM_ZONE_TOKEN: 'token_9' });
+  assert.deepEqual(r.out.map(x => [x.json.sub_id, x.json.zone_token]), [['k1', 'token_7'], ['r1', 'token_9']]);
+});
+
+test('Binom: когда искать нечего, уходит один элемент без поиска — иначе события не запишутся', async () => {
+  const r = await needZone(['s1', 's3', 's4', 's5'], binomLeads);
+  assert.deepEqual(r.out.map(x => x.json), [{ lookup: false }]);
+});
+
+const zoneReply = report => ({ statusCode: 200, body: { report: [{ id: 'totals', name: 'totals', clicks: '50', leads: '3' }, ...report], totals: {} } });
+const setZone = (items, rows, wanted) => run(node(workflow('10-collect-binom.json'), 'zaBinom-setzone').parameters.jsCode,
+  { items: items.map(json => ({ json })), env: binomEnv, nodes: { 'Нормализовать конверсии': [{ json: { rows } }], 'Кому нужна зона': wanted.map(i => ({ json: { lookup: true, i } })) } });
+
+test('Binom: зона лида берётся из отчёта с одной зоной с лидом, строка итогов не считается', async () => {
+  const r = await setZone([zoneReply([{ id: 'r2', name: '4844373', clicks: '1', leads: '1' }]),
+    zoneReply([{ id: 'r5', name: '4004815', clicks: '1', leads: '0' }, { id: 'r6', name: '4844373', clicks: '1', leads: '1' }])], JSON.parse(JSON.stringify(binomLeads)), [0, 2]);
+  assert.deepEqual(r.out[0].json.rows.map(x => [x.sub_id, x.token_1]), [['s1', '4844373'], ['s2', '590'], ['s3', '4844373'], ['s4', ''], ['s5', '']]);
+  assert.equal(r.out[0].json.rows[0].binom_campaign_id, '1929');
+});
+
+test('Binom: несколько зон с лидом, пустой отчёт и ошибка оставляют зону пустой', async () => {
+  const r = await setZone([zoneReply([{ name: 'A', leads: '1' }, { name: 'B', leads: '1' }]), { statusCode: 200, body: { report: [] } }, { statusCode: 500, body: { errors: 'down' } }],
+    JSON.parse(JSON.stringify(binomLeads)), [0, 2, 3]);
+  assert.deepEqual(r.out[0].json.rows.map(x => x.token_1), ['', '590', '', '', '']);
+});
+
+test('Binom: без поиска зоны события уходят на запись как есть', async () => {
+  const code = node(workflow('10-collect-binom.json'), 'zaBinom-nozone').parameters.jsCode;
+  const r = await run(code, { items: [{ json: { lookup: false } }], env: {}, nodes: { 'Нормализовать конверсии': [{ json: { rows: binomLeads } }] } });
+  assert.equal(r.out[0].json.rows, binomLeads);
+});
+
+test('Binom: сутки отчёта по зонам совпадают с сутками сети — TrafficStars по UTC, остальные по BINOM_TIMEZONE', async () => {
+  const code = node(workflow('10-collect-binom.json'), 'zaBinom-pairs').parameters.jsCode;
+  const ctx = env => ({ items: [{ json: { day: '2026-12-29' } }], env, nodes: { 'Есть дни': [{ json: { day: '2026-12-29' } }] } });
+  const r = await run(code, ctx({ ...binomEnv, BINOM_CAMPAIGN_MAP: '1855:ts1723313,1933:kd985197,1940:rm100' }));
+  assert.deepEqual(r.out.map(x => [x.json.net_campaign_id, x.json.zone_token, x.json.timezone]), [['ts1723313', 'token_1', 'UTC'], ['kd985197', 'token_1', 'Europe/Moscow'], ['rm100', 'token_1', 'Europe/Moscow']]);
+  const custom = await run(code, ctx({ BINOM_CAMPAIGN_MAP: '1855:ts1723313,1933:kd985197', BINOM_TIMEZONE: 'Etc/GMT-3', BINOM_TIMEZONE_TRAFFICSTARS: 'America/New_York' }));
+  assert.deepEqual(custom.out.map(x => x.json.timezone), ['America/New_York', 'Etc/GMT-3']);
+});
+
+test('Binom: запрос зоны лида идёт через прокси и в том же времени суток, что и журнал конверсий', () => {
+  const wf = workflow('10-collect-binom.json');
+  const query = id => Object.fromEntries(node(wf, id).parameters.queryParameters.parameters.map(p => [p.name, p.value]));
+  assert.equal(query('zaBinom-zone').timezone, 'Europe/Moscow');
+  assert.equal(query('zaBinom-0002').timezone, 'Europe/Moscow');
+  assert.match(query('zaBinom-visits').timezone, /\$json\.timezone \|\| \$env\.BINOM_TIMEZONE/);
+  assert.deepEqual(query('zaBinom-zone'), { datePreset: 'custom_time', dateFrom: '={{ $json.from }}', dateTo: '={{ $json.to }}', timezone: 'Europe/Moscow', sortColumn: 'clicks', sortType: 'desc',
+    'ids[]': '={{ $json.binom_campaign_id }}', 'groupings[]': "={{ $json.zone_token || $env.BINOM_ZONE_TOKEN || 'token_1' }}", limit: '50', offset: '0' });
+  const next = from => wf.connections[from].main.map(o => o.map(x => x.node));
+  assert.deepEqual(next('Нормализовать конверсии'), [['Зоны лидов в базе']]);
+  assert.deepEqual(next('Есть лиды без зоны'), [['Зона лида'], ['Зона не нужна']]);
+  assert.deepEqual([next('Поставить зона'), next('Зона не нужна')], [[['Записать события']], [['Записать события']]]);
+  assert.equal(node(wf, 'zaBinom-ifzone').alwaysOutputData, undefined, 'у пустой ветки IF нет элемента: без поиска запроса зоны не будет');
+  assert.equal(node(wf, 'zaBinom-ifzone').parameters.conditions.conditions[0].leftValue, '={{ $json.lookup === true }}');
+  const binomHttp = wf.nodes.filter(n => n.type === 'n8n-nodes-base.httpRequest');
+  for (const n of binomHttp) {
+    assert.equal(n.parameters.options.proxy, "={{ ($env.BINOM_PROXY || '').trim() }}", n.name);
+    assert.equal(n.credentials.httpHeaderAuth.name, 'Binom API', n.name);
+  }
+  assert.equal(node(wf, 'zaBinom-zone').parameters.url, node(wf, 'zaBinom-visits').parameters.url, 'зона лида читается тем же отчётом campaign');
+});
+
+// 30.12.2026 узел с незакрытым выражением в параметре остановил сборщик на сервере: n8n не вычислил параметр.
+test('во всех воркфлоу у каждого выражения в параметрах есть закрывающие скобки', () => {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const dir = path.join(__dirname, '../../n8n/workflows');
+  const strings = v => typeof v === 'string' ? [v] : Array.isArray(v) ? v.flatMap(strings) : v && typeof v === 'object' ? Object.values(v).flatMap(strings) : [];
+  const bad = [];
+  for (const name of fs.readdirSync(dir).filter(n => n.endsWith('.json'))) {
+    for (const n of workflow(name).nodes) {
+      for (const s of strings(n.parameters || {})) {
+        if ((s.match(/\{\{/g) || []).length !== (s.match(/\}\}/g) || []).length) bad.push(`${name} / ${n.name}: ${s.slice(0, 80)}`);
+      }
+    }
+  }
+  assert.deepEqual(bad, []);
+});
+
+// Параметры узлов Postgres заданы выражениями n8n. Здесь вычисляется код внутри {{ }}: ошибка в нём на сервере
+// остановила сборщик 30.12.2026 (значение параметра оказалось не массивом).
+test('Binom: параметры запросов узлов Postgres вычисляются в массив значений', async () => {
+  const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
+  const evalExpr = (text, { json = {}, nodes = {}, env = binomEnv } = {}) => {
+    const m = String(text).match(/^=\{\{([\s\S]*)\}\}$/);
+    assert.ok(m, 'выражение имеет вид ={{ … }}');
+    const $ = name => ({ first: () => (nodes[name] || [{ json: {} }])[0], all: () => nodes[name] || [] });
+    return new AsyncFunction('$json', '$env', '$', 'return ' + m[1])(json, env, $);
+  };
+  const param = id => node(workflow('10-collect-binom.json'), id).parameters.options.queryReplacement;
+  const norm = { 'Нормализовать конверсии': [{ json: { rows: binomLeads } }] };
+  assert.deepEqual(await evalExpr(param('zaBinom-knownzones'), { nodes: norm }), [JSON.stringify(binomLeads.map(r => r.sub_id))]);
+  assert.deepEqual(await evalExpr(param('zaBinom-knownzones'), { nodes: { 'Нормализовать конверсии': [{ json: { rows: [] } }] } }), ['[]']);
+  assert.deepEqual(await evalExpr(param('zaBinom-0003'), { json: { rows: binomLeads } }), [JSON.stringify(binomLeads), 'token_1', 'token_2']);
+});
+
 // ===== Remoby и TrafficStars: карточки =====
 test('Remoby: карточка кампании, адрес и заголовок', async () => {
   const code = node(workflow('28-collect-remoby.json'), 'rm-card').parameters.jsCode;

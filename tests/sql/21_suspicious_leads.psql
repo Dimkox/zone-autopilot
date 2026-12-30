@@ -1,0 +1,60 @@
+-- 025: пометка «подозрительный лид»
+SELECT opt.sync_config('{"ts_campaign_ids":"1723313,1723362,1723363,1723364,1723365","mode":"shadow","target_lead":"1.5","target_cac":"10","max_cac":"20"}');
+UPDATE opt.campaign_cfg SET net_countries='US', net_name='-1855-trs-preroll-us-mob-ios' WHERE campaign_id='ts1723313';
+UPDATE opt.campaign_cfg SET net_countries='GB', net_name='-1930-trs-preroll-uk-mob-ios' WHERE campaign_id='ts1723363';
+
+INSERT INTO opt.ts_hour_spend(campaign_id, hour_utc, spend) VALUES
+  ('ts1723313', ((now() AT TIME ZONE 'Europe/Moscow')::date::timestamp AT TIME ZONE 'Europe/Moscow') + interval '1 hour', 25),
+  ('ts1723363', ((now() AT TIME ZONE 'Europe/Moscow')::date::timestamp AT TIME ZONE 'Europe/Moscow') + interval '1 hour', 23);
+
+SELECT opt.load_binom_conversions(('{"rows":[
+ {"id":"a1","campaign":"-1855-trs-preroll-us-mob-ios (id:1855)","status":"reg","conversed_at":"' || to_char((now() AT TIME ZONE 'Europe/Moscow')::date + time '00:52', 'YYYY-MM-DD HH24:MI:SS') || '","payout":0},
+ {"id":"a2","campaign":"-1855-trs-preroll-us-mob-ios (id:1855)","status":"reg","conversed_at":"' || to_char((now() AT TIME ZONE 'Europe/Moscow')::date + time '00:56', 'YYYY-MM-DD HH24:MI:SS') || '","payout":0},
+ {"id":"a3","campaign":"-1855-trs-preroll-us-mob-ios (id:1855)","status":"reg","conversed_at":"' || to_char((now() AT TIME ZONE 'Europe/Moscow')::date + time '01:06', 'YYYY-MM-DD HH24:MI:SS') || '","payout":0},
+ {"id":"u1","campaign":"-1930-trs-preroll-uk-mob-ios (id:1930)","status":"reg","conversed_at":"' || to_char((now() AT TIME ZONE 'Europe/Moscow')::date + time '00:31', 'YYYY-MM-DD HH24:MI:SS') || '","payout":0},
+ {"id":"u2","campaign":"-1930-trs-preroll-uk-mob-ios (id:1930)","status":"reg","conversed_at":"' || to_char((now() AT TIME ZONE 'Europe/Moscow')::date + time '01:07', 'YYYY-MM-DD HH24:MI:SS') || '","payout":0}
+]}')::jsonb, '1855:ts1723313,1929:ts1723362,1930:ts1723363,1931:ts1723364,1932:ts1723365') >= 0;
+
+SELECT t.eq('до проверки все 5 лидов ждут карточку клика', jsonb_array_length(opt.pending_lead_clicks(60)), 5);
+SELECT t.eq('лимит очереди', jsonb_array_length(opt.pending_lead_clicks(2)), 2);
+
+-- u1: Private Relay через Fastly, u2: хостинг Brightbox, a1: ошибка чтения, остальные чистые
+SELECT t.eq('пометки записаны', opt.load_lead_marks('[
+ {"click_id":"u1","ok":true,"spot_id":"5035232","isp":"Fastly, Inc.","organization":"iCloud Private Relay","connection":"Corporate","binom_datacenter":null,"is_suspicious":true,"suspicious_reason":"private_relay_vpn"},
+ {"click_id":"u2","ok":true,"spot_id":"20789","isp":"F & W Networks Ltd","organization":"Brightbox Systems Ltd","connection":"Corporate","binom_datacenter":null,"is_suspicious":true,"suspicious_reason":"hosting"},
+ {"click_id":"a1","ok":false,"error":"timeout"},
+ {"click_id":"a2","ok":true,"spot_id":"3667706","isp":"Charter Communications","organization":"Spectrum","is_suspicious":false,"suspicious_reason":null},
+ {"click_id":"a3","ok":true,"spot_id":"5056082","isp":"Frontier Communications Solutions","organization":"FTR3 FiberOptic-D Long Beach CA","is_suspicious":false,"suspicious_reason":null},
+ {"click_id":"нет-такого","ok":true,"is_suspicious":true,"suspicious_reason":"hosting"}
+]'), 5);
+
+SELECT t.eq('Private Relay помечен', (SELECT suspicious_reason FROM opt.binom_lead WHERE click_id='u1'), 'private_relay_vpn');
+SELECT t.eq('хостинг помечен', (SELECT suspicious_reason FROM opt.binom_lead WHERE click_id='u2'), 'hosting');
+SELECT t.eq('спот сохранён', (SELECT spot_id FROM opt.binom_lead WHERE click_id='u2'), '20789');
+SELECT t.eq('чистый лид не помечен', (SELECT is_suspicious FROM opt.binom_lead WHERE click_id='a2'), false);
+SELECT t.eq('ошибка чтения не считается проверкой', (SELECT checked_at IS NULL FROM opt.binom_lead WHERE click_id='a1'), true);
+SELECT t.eq('после проверки в очереди только ошибка', opt.pending_lead_clicks(60), '["a1"]'::jsonb);
+SELECT t.eq('лиды не удалены', (SELECT count(*) FROM opt.binom_conv), 5::bigint);
+SELECT t.eq('в представлении 2 подозрительных', (SELECT count(*) FROM opt.v_binom_leads WHERE is_suspicious), 2::bigint);
+
+-- повторная запись той же карточки не плодит строк
+SELECT opt.load_lead_marks('[{"click_id":"u1","ok":true,"spot_id":"5035232","isp":"Fastly, Inc.","organization":"iCloud Private Relay","is_suspicious":true,"suspicious_reason":"private_relay_vpn"}]');
+SELECT t.eq('повтор не плодит строк', (SELECT count(*) FROM opt.binom_lead), 5::bigint);
+
+-- ошибка потом прочитана: пометка ставится
+SELECT opt.load_lead_marks('[{"click_id":"a1","ok":true,"spot_id":"1","isp":"Amazon Technologies Inc","organization":"Amazon","is_suspicious":true,"suspicious_reason":"hosting"}]');
+SELECT t.eq('повтор после ошибки проверяет лид', (SELECT checked_at IS NOT NULL FROM opt.binom_lead WHERE click_id='a1'), true);
+SELECT t.eq('очередь пуста', jsonb_array_length(opt.pending_lead_clicks(60)), 0);
+
+-- US: 3 лида, из них 1 подозрительный: чистых 2, CPL 25/2 = 12.5 > 2
+-- UK: 2 лида, оба подозрительные: чистых 0, расход 23 > 2*1.5
+SELECT t.eq('алерты по чистым лидам', opt.cpl_alert_check(1.5, true), 2);
+SELECT t.eq('US: CPL по чистым лидам', (SELECT round(cpl::numeric,2) FROM opt.cpl_alert_log WHERE campaign_id='ts1723313'), 12.50);
+SELECT t.eq('US: в журнале чистые лиды', (SELECT leads FROM opt.cpl_alert_log WHERE campaign_id='ts1723313'), 2);
+SELECT t.eq('UK: алерт без чистых лидов', (SELECT leads FROM opt.cpl_alert_log WHERE campaign_id='ts1723363'), 0);
+SELECT t.eq('текст называет подозрительные лиды', (SELECT count(*) FROM opt.outbox WHERE body LIKE '%подозрительных лидов 1%' AND dedupe_key LIKE 'cpl:ts1723313:%'), 1::bigint);
+SELECT t.eq('текст UK: подозрительных 2', (SELECT count(*) FROM opt.outbox WHERE body LIKE '%чистых лидов 0, подозрительных лидов 2%' AND dedupe_key LIKE 'cpl:ts1723363:%'), 1::bigint);
+
+-- миграция повторно безопасна
+\i db/migrations/025_suspicious_leads.sql
+SELECT t.eq('повтор миграции сохраняет пометки', (SELECT count(*) FROM opt.binom_lead WHERE is_suspicious), 3::bigint);

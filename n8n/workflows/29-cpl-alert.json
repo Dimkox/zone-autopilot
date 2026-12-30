@@ -171,7 +171,7 @@
     },
     {
       "id": "cpl-save",
-      "name": "Записать и проверить CPL",
+      "name": "Записать расход и конверсии",
       "type": "n8n-nodes-base.postgres",
       "typeVersion": 2.6,
       "position": [
@@ -186,7 +186,7 @@
       },
       "parameters": {
         "operation": "executeQuery",
-        "query": "SELECT (SELECT count(*) FROM jsonb_array_elements($1::jsonb) h WHERE (h->>'ok')::boolean AND opt.load_ts_hours(h->>'campaign_id', h->'body') >= 0) AS hours_loaded,\n       CASE WHEN $2::boolean THEN opt.load_binom_conversions($3::jsonb, $4) END AS conversions_loaded,\n       opt.cpl_alert_check(nullif($5, '')::float8, $2::boolean) AS alerts,\n       $6 AS conv_error",
+        "query": "SELECT (SELECT count(*) FROM jsonb_array_elements($1::jsonb) h WHERE (h->>'ok')::boolean AND opt.load_ts_hours(h->>'campaign_id', h->'body') >= 0) AS hours_loaded,\n       CASE WHEN $2::boolean THEN opt.load_binom_conversions($3::jsonb, $4) END AS conversions_loaded,\n       $2::boolean AS conv_ok, nullif($5, '') AS target_lead, $6 AS conv_error",
         "options": {
           "queryReplacement": "={{ [JSON.stringify($json.hours), $json.conv_ok, JSON.stringify($json.conv || {rows: []}), $json.map, String($json.target_lead ?? ''), $json.conv_error || ''] }}"
         }
@@ -205,6 +205,63 @@
         "width": 560,
         "height": 220,
         "content": "## Алерт: цена лида за сегодня (только чтение)\nРаз в час в :35. Почасовой расход TrafficStars (часы UTC) и конверсии Binom (/public/api/v1/conversions).\nopt.cpl_alert_check: если за сегодня по МСК у кампании CPL выше цели лида (US $2, Европа $1.5, ЛатАм $1, иначе TARGET_LEAD) и лидов не меньше 2, или лидов 0 и расход больше двух целей, пишет алерт в outbox.\nОдин раз на кампанию в сутки, повтор только если CPL вырос на 50%. Токен TrafficStars берётся так же, как в сборе 26."
+      }
+    },
+    {
+      "id": "cpl-pending",
+      "name": "Лиды без карточки клика",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1780,
+        80
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.pending_lead_clicks(60) AS pending",
+        "options": {}
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      }
+    },
+    {
+      "id": "cpl-marks",
+      "name": "Карточки кликов лидов",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2000,
+        80
+      ],
+      "parameters": {
+        "jsCode": "// Только чтение. Для лидов, у которых ещё нет карточки клика, читает /public/api/v1/click/info/{click_id}.\n// По карточке ставит спот (token_11) и пометку «подозрительный»: Private Relay/VPN, хостинг или датацентр Binom.\n// Лиды не удаляются. Повторно уже проверенные клики не читаются (список даёт opt.pending_lead_clicks).\nconst sleep = ms => new Promise(r => setTimeout(r, ms));\nconst bnBase = ($env.BINOM_URL || '').replace(/\\/+$/, '');\nlet pending = $input.first()?.json?.pending;\nif (typeof pending === 'string') { try { pending = JSON.parse(pending); } catch (e) { pending = []; } }\nif (!Array.isArray(pending)) pending = [];\n\n// Пометка «подозрительный лид». Регистрация или продажа не удаляется, только помечается.\n// Причины:\n//   private_relay_vpn — клик через iCloud Private Relay или VPN/CDN-выход Cloudflare, Fastly, Akamai;\n//   hosting           — организация или ISP клика совпадает с хостером (список фильтров Binom плюс Brightbox, F & W Networks, DediPath);\n//   binom_datacenter  — Binom сам пометил клик как датацентр.\n// /click/info не отдаёт флаг датацентра. Поэтому флаг берём из журнала кликов (колонка is_datacenter),\n// если журнал его отдаёт. Если не отдаёт, датацентр определяем по организациям, которые Binom\n// в отчёте по группировке datacenter относит только к «Datacenter».\n\nconst PRIVATE_RELAY = [\n  'icloud private relay', 'private relay', 'cloudflare', 'fastly',\n];\n\n// Хостеры: короткие основы названий, сравнение по вхождению, без учёта регистра.\nconst HOSTING = [\n  'amazon web services', 'amazon data services', 'amazon technologies', 'amazon.com, inc',\n  'google cloud', 'microsoft corporation', 'microsoft azure', 'microsoft corp',\n  'digitalocean', 'digital ocean', 'hetzner', 'ovh', 'linode', 'akamai connected cloud',\n  'choopa', 'vultr', 'constant company', 'contabo', 'leaseweb', 'm247', 'alibaba', 'aliyun', 'ali cloud', 'alicloud',\n  'tencent cloud', 'tencentcloud', 'tencent idc', 'tencent computer system', 'shenzhen tencent', 'shen zhen tencent',\n  'oracle cloud', 'oracle corporation', 'scaleway', 'online sas', 'ionos', 'hostinger', 'datacamp',\n  'cdn77', 'psychz', 'quadranet', 'colocrossing', 'colo crossing', 'yandex.cloud', 'yandex cloud',\n  'opera software', 'opera norway',\n  'brightbox', 'f & w networks', 'f&w networks', 'dedipath',\n];\n\n// Организации, которые Binom относит к датацентрам, но которые не хостинг и не Private Relay.\n// Мобильных операторов и домашних провайдеров здесь нет.\nconst DATACENTER_ORGS = [\n  'open infra', 'virtualplatform', 'vp wan', 'telegram messenger',\n];\n\nconst norm = s => String(s || '').toLowerCase().replace(/\\s+/g, ' ').trim();\n\nfunction isPrivateRelay(isp, org) {\n  const a = norm(isp), b = norm(org);\n  if (PRIVATE_RELAY.some(n => a.includes(n) || b.includes(n))) return true;\n  // Akamai Technologies — выход Private Relay. Akamai Connected Cloud (Linode) — хостинг, его сюда не берём.\n  const akamai = s => s.includes('akamai') && !s.includes('akamai connected cloud');\n  return akamai(a) || akamai(b);\n}\n\nfunction hostingMatch(isp, org) {\n  const a = norm(isp), b = norm(org);\n  return HOSTING.find(n => a.includes(n) || b.includes(n)) || null;\n}\n\nfunction datacenterOrg(isp, org) {\n  const a = norm(isp), b = norm(org);\n  return DATACENTER_ORGS.some(n => a.includes(n) || b.includes(n));\n}\n\n// info — ответ /public/api/v1/click/info/{click_id}. dcFlag — true/false из журнала кликов или null, если неизвестен.\nfunction classifyLead(info, dcFlag = null) {\n  const isp = info && info.isp, org = info && info.organization;\n  if (isPrivateRelay(isp, org)) return { is_suspicious: true, suspicious_reason: 'private_relay_vpn' };\n  if (hostingMatch(isp, org)) return { is_suspicious: true, suspicious_reason: 'hosting' };\n  if (dcFlag === true || (dcFlag == null && datacenterOrg(isp, org))) return { is_suspicious: true, suspicious_reason: 'binom_datacenter' };\n  return { is_suspicious: false, suspicious_reason: null };\n}\n\nfunction truthy(v) {\n  if (v === true || v === 1) return true;\n  if (v === false || v === 0) return false;\n  const s = norm(v);\n  if (['yes', 'true', '1', 'datacenter', 'да'].includes(s)) return true;\n  if (['no', 'false', '0', 'not datacenter', 'нет', ''].includes(s)) return false;\n  return null;\n}\n\nconst marks = [];\nfor (const id of pending.slice(0, 60)) {\n  await sleep(250);\n  try {\n    const info = await this.helpers.httpRequest({ method: 'GET', url: bnBase + '/public/api/v1/click/info/' + encodeURIComponent(id),\n      json: true, timeout: 30000, headers: { 'api-key': $env.BINOM_API_KEY || '', Accept: 'application/json' } });\n    if (!info || typeof info !== 'object' || Array.isArray(info) || (!('isp' in info) && !('organization' in info) && !('token_11' in info))) {\n      marks.push({ click_id: id, ok: false, error: 'карточка клика без полей isp/organization' });\n      continue;\n    }\n    const dc = 'is_datacenter' in info ? truthy(info.is_datacenter) : null;\n    const c = classifyLead(info, dc);\n    marks.push({ click_id: id, ok: true, spot_id: info.token_11 == null ? '' : String(info.token_11), isp: info.isp ?? null,\n      organization: info.organization ?? null, connection: info.connection ?? null, binom_datacenter: dc,\n      is_suspicious: c.is_suspicious, suspicious_reason: c.suspicious_reason });\n  } catch (e) {\n    marks.push({ click_id: id, ok: false, error: String(e && e.message || e).slice(0, 200) });\n  }\n}\nreturn [{ json: { marks, checked: marks.filter(m => m.ok).length, failed: marks.filter(m => !m.ok).length } }];\n"
+      }
+    },
+    {
+      "id": "cpl-check",
+      "name": "Записать пометки и проверить CPL",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        2220,
+        80
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.load_lead_marks($1::jsonb) AS marks_loaded,\n       opt.cpl_alert_check(nullif($2, '')::float8, $3::boolean) AS alerts,\n       $4::int AS marks_failed,\n       $5 AS conv_error",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.marks || []), $('Записать расход и конверсии').first().json.target_lead || '', $('Записать расход и конверсии').first().json.conv_ok, Number($json.failed || 0), $('Записать расход и конверсии').first().json.conv_error || ''] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
       }
     }
   ],
@@ -297,7 +354,40 @@
       "main": [
         [
           {
-            "node": "Записать и проверить CPL",
+            "node": "Записать расход и конверсии",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Записать расход и конверсии": {
+      "main": [
+        [
+          {
+            "node": "Лиды без карточки клика",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Лиды без карточки клика": {
+      "main": [
+        [
+          {
+            "node": "Карточки кликов лидов",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Карточки кликов лидов": {
+      "main": [
+        [
+          {
+            "node": "Записать пометки и проверить CPL",
             "type": "main",
             "index": 0
           }
