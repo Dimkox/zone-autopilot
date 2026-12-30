@@ -293,13 +293,13 @@ test('Binom: без поиска зоны события уходят на за�
   assert.equal(r.out[0].json.rows, binomLeads);
 });
 
-test('Binom: сутки отчёта по зонам совпадают с сутками сети — TrafficStars по UTC, остальные по BINOM_TIMEZONE', async () => {
+test('Binom: сутки отчёта по зонам — московские для всех сетей, включая TrafficStars', async () => {
   const code = node(workflow('10-collect-binom.json'), 'zaBinom-pairs').parameters.jsCode;
   const ctx = env => ({ items: [{ json: { day: '2026-12-29' } }], env, nodes: { 'Есть дни': [{ json: { day: '2026-12-29' } }] } });
   const r = await run(code, ctx({ ...binomEnv, BINOM_CAMPAIGN_MAP: '1855:ts1723313,1933:kd985197,1940:rm100' }));
-  assert.deepEqual(r.out.map(x => [x.json.net_campaign_id, x.json.zone_token, x.json.timezone]), [['ts1723313', 'token_1', 'UTC'], ['kd985197', 'token_1', 'Europe/Moscow'], ['rm100', 'token_1', 'Europe/Moscow']]);
+  assert.deepEqual(r.out.map(x => [x.json.net_campaign_id, x.json.zone_token, x.json.timezone]), [['ts1723313', 'token_1', 'Europe/Moscow'], ['kd985197', 'token_1', 'Europe/Moscow'], ['rm100', 'token_1', 'Europe/Moscow']]);
   const custom = await run(code, ctx({ BINOM_CAMPAIGN_MAP: '1855:ts1723313,1933:kd985197', BINOM_TIMEZONE: 'Etc/GMT-3', BINOM_TIMEZONE_TRAFFICSTARS: 'America/New_York' }));
-  assert.deepEqual(custom.out.map(x => x.json.timezone), ['America/New_York', 'Etc/GMT-3']);
+  assert.deepEqual(custom.out.map(x => x.json.timezone), ['Europe/Moscow', 'Europe/Moscow']);
 });
 
 test('Binom: запрос зоны лида идёт через прокси и в том же времени суток, что и журнал конверсий', () => {
@@ -307,7 +307,7 @@ test('Binom: запрос зоны лида идёт через прокси и 
   const query = id => Object.fromEntries(node(wf, id).parameters.queryParameters.parameters.map(p => [p.name, p.value]));
   assert.equal(query('zaBinom-zone').timezone, 'Europe/Moscow');
   assert.equal(query('zaBinom-0002').timezone, 'Europe/Moscow');
-  assert.match(query('zaBinom-visits').timezone, /\$json\.timezone \|\| \$env\.BINOM_TIMEZONE/);
+  assert.equal(query('zaBinom-visits').timezone, 'Europe/Moscow');
   assert.deepEqual(query('zaBinom-zone'), { datePreset: 'custom_time', dateFrom: '={{ $json.from }}', dateTo: '={{ $json.to }}', timezone: 'Europe/Moscow', sortColumn: 'clicks', sortType: 'desc',
     'ids[]': '={{ $json.binom_campaign_id }}', 'groupings[]': "={{ $json.zone_token || $env.BINOM_ZONE_TOKEN || 'token_1' }}", limit: '50', offset: '0' });
   const next = from => wf.connections[from].main.map(o => o.map(x => x.node));
@@ -460,7 +460,9 @@ test('26: флаги читаются в конце, после отметки �
   assert.deepEqual(next(wf, 'Загрузка завершена'), ['Кампании для флагов']);
   assert.deepEqual(next(wf, 'Кампании для флагов'), ['Флаги ограничений креативов']);
   assert.deepEqual(next(wf, 'Флаги ограничений креативов'), ['Записать флаги креативов']);
-  assert.equal(wf.connections['Записать флаги креативов'], undefined, 'запись флагов — последний узел');
+  assert.deepEqual(next(wf, 'Записать флаги креативов'), ['Почасовой расход'], 'после флагов — почасовой расход для суток МСК');
+  assert.deepEqual(next(wf, 'Почасовой расход'), ['Записать часы и собрать сутки МСК']);
+  assert.equal(wf.connections['Записать часы и собрать сутки МСК'], undefined, 'сборка суток МСК — последний узел');
   assert.equal(node(wf, 'ts-fl-camps').parameters.query, node(wf, 'ts-camps').parameters.query, 'те же кампании, что и у расхода');
   assert.equal(node(wf, 'ts-fl-save').parameters.query, 'SELECT opt.load_ts_banner_flags($1, $2::jsonb) AS banners');
   for (const n of wf.nodes) {
@@ -468,7 +470,9 @@ test('26: флаги читаются в конце, после отметки �
       if (/auth\/token/.test(n.parameters.url)) assert.equal(n.parameters.method, 'POST', n.name + ': обновление токена');
       else assert.equal(n.parameters.method, 'GET', n.name);
     }
-    if (n.parameters && n.parameters.jsCode) assert.doesNotMatch(n.parameters.jsCode, /method:\s*'(POST|PUT|PATCH|DELETE)'/, n.name);
+    // почасовой отчёт /v2/campaigns/statistics читается через POST, записи в сеть там нет
+    if (n.parameters && n.parameters.jsCode && n.id !== 'ts-hours-read') assert.doesNotMatch(n.parameters.jsCode, /method:\s*'(POST|PUT|PATCH|DELETE)'/, n.name);
+    if (n.id === 'ts-hours-read') { assert.match(n.parameters.jsCode, /\/v2\/campaigns\/statistics/); assert.doesNotMatch(n.parameters.jsCode, /method:\s*'(PUT|PATCH|DELETE)'/); }
   }
 });
 

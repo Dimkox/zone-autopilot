@@ -1,0 +1,62 @@
+-- Сутки по Москве (027): TrafficStars собирается из часов UTC, отчёт без строк про прелендер для кампаний без лендинга
+\set cfg '{"ts_campaign_ids":"1723362","kd_campaign_ids":"985197","rm_campaign_ids":"100","mode":"shadow"}'
+SELECT opt.sync_config(:'cfg');
+
+-- Сутки UTC 10.12: площадка A $24 за 24 часа ровно? Задаём часы явно.
+-- Московские сутки 11.12 = 10.12 21:00 UTC .. 11.12 20:59 UTC.
+SELECT opt.load_ts_spend('ts1723362', '2026-12-09', '[]');
+SELECT opt.load_ts_spend('ts1723362', '2026-12-10', '[{"spot_id":"A","impressions":2400,"amount":24},{"spot_id":"B","impressions":240,"amount":2.4}]');
+SELECT opt.load_ts_spend('ts1723362', '2026-12-11', '[{"spot_id":"A","impressions":2400,"amount":24},{"spot_id":"C","impressions":100,"amount":1}]');
+SELECT opt.load_ts_spend('ts1723362', '2026-12-12', '[]');
+
+-- часы: 10.12 UTC по $1 каждый час, 11.12 UTC по $2 каждый час
+INSERT INTO opt.ts_hour_spend(campaign_id, hour_utc, spend, impressions, clicks)
+SELECT 'ts1723362', ('2026-12-10'::timestamp AT TIME ZONE 'UTC') + make_interval(hours => h), 1, 100, 1 FROM generate_series(0, 23) h;
+INSERT INTO opt.ts_hour_spend(campaign_id, hour_utc, spend, impressions, clicks)
+SELECT 'ts1723362', ('2026-12-11'::timestamp AT TIME ZONE 'UTC') + make_interval(hours => h), 2, 100, 1 FROM generate_series(0, 23) h;
+
+SELECT opt.rebuild_ts_msk('ts1723362');
+
+-- МСК 11.12: 3 часа суток UTC 10.12 + 21 час суток UTC 11.12. Площадки приведены к сумме часов суток UTC:
+-- 10.12 UTC: часы $24, площадки $26.40; 11.12 UTC: часы $48, площадки $25.
+SELECT t.eq('МСК 11.12 площадка A', (SELECT round(spend, 4) FROM opt.zone_spend WHERE campaign_id='ts1723362' AND stat_date='2026-12-11' AND zone_id='A'), round((24*24.0/26.4*3.0/24 + 24*48.0/25*21.0/24)::numeric, 4));
+SELECT t.eq('МСК 11.12 площадка B только из вечера 10.12 UTC', (SELECT round(spend, 4) FROM opt.zone_spend WHERE campaign_id='ts1723362' AND stat_date='2026-12-11' AND zone_id='B'), round((2.4*24.0/26.4*3.0/24)::numeric, 4));
+SELECT t.eq('МСК 11.12 площадка C только из 11.12 UTC', (SELECT round(spend, 4) FROM opt.zone_spend WHERE campaign_id='ts1723362' AND stat_date='2026-12-11' AND zone_id='C'), round((1*48.0/25*21.0/24)::numeric, 4));
+SELECT t.eq('итог МСК 11.12 = сумма часов МСК (3*1 + 21*2)', (SELECT round(spend, 4) FROM opt.campaign_spend WHERE campaign_id='ts1723362' AND stat_date='2026-12-11'), 45.0000);
+SELECT t.eq('сумма площадок МСК 11.12 = сумма часов, если сутки UTC сходятся', (SELECT round(sum(spend), 2) FROM opt.zone_spend WHERE campaign_id='ts1723362' AND stat_date='2026-12-11'),
+  (SELECT round(sum(spend)::numeric, 2) FROM opt.ts_hour_spend WHERE campaign_id='ts1723362' AND (hour_utc AT TIME ZONE 'Europe/Moscow')::date = '2026-12-11'));
+SELECT t.eq('показы МСК 11.12 площадки A', (SELECT impressions FROM opt.zone_spend WHERE campaign_id='ts1723362' AND stat_date='2026-12-11' AND zone_id='A'), round(2400*2400.0/2640*3.0/24 + 2400*2400.0/2500*21.0/24)::bigint);
+
+-- граница: час 20:00 UTC 11.12 = 23:00 МСК 11.12, час 21:00 UTC 11.12 = 00:00 МСК 12.12
+SELECT t.eq('час 21:00 UTC относится к следующим суткам МСК', (('2026-12-11 21:00+00'::timestamptz) AT TIME ZONE 'Europe/Moscow')::date, '2026-12-12'::date);
+SELECT t.eq('час 20:00 UTC относится к тем же суткам МСК', (('2026-12-11 20:00+00'::timestamptz) AT TIME ZONE 'Europe/Moscow')::date, '2026-12-11'::date);
+
+-- сырые сутки UTC сохранены
+SELECT t.eq('сырые сутки UTC площадок сохранены', (SELECT round(sum(spend), 2) FROM opt.ts_spot_day_utc WHERE campaign_id='ts1723362' AND utc_date='2026-12-10'), 26.40);
+
+-- повторная загрузка by-spot не возвращает сутки UTC в zone_spend
+SELECT opt.load_ts_spend('ts1723362', '2026-12-11', '[{"spot_id":"A","impressions":2400,"amount":24},{"spot_id":"C","impressions":100,"amount":1}]');
+SELECT t.eq('после повторной загрузки МСК 11.12 не стал сутками UTC', (SELECT round(sum(spend), 2) FROM opt.zone_spend WHERE campaign_id='ts1723362' AND stat_date='2026-12-11'),
+  (SELECT round(sum(spend)::numeric, 2) FROM opt.ts_hour_spend WHERE campaign_id='ts1723362' AND (hour_utc AT TIME ZONE 'Europe/Moscow')::date = '2026-12-11'));
+
+-- неравномерные часы: весь расход 10.12 UTC в часах 21-23 UTC
+DELETE FROM opt.ts_hour_spend WHERE campaign_id='ts1723362';
+INSERT INTO opt.ts_hour_spend(campaign_id, hour_utc, spend, impressions, clicks)
+SELECT 'ts1723362', ('2026-12-10'::timestamp AT TIME ZONE 'UTC') + make_interval(hours => h), 8, 800, 1 FROM generate_series(21, 23) h;
+INSERT INTO opt.ts_hour_spend(campaign_id, hour_utc, spend, impressions, clicks)
+SELECT 'ts1723362', ('2026-12-11'::timestamp AT TIME ZONE 'UTC') + make_interval(hours => h), 1, 100, 1 FROM generate_series(0, 23) h;
+SELECT opt.rebuild_ts_msk('ts1723362');
+SELECT t.eq('весь расход вечера UTC уходит в следующие сутки МСК: B целиком в МСК 11.12', (SELECT round(spend, 4) FROM opt.zone_spend WHERE campaign_id='ts1723362' AND stat_date='2026-12-11' AND zone_id='B'), round((2.4*24.0/26.4)::numeric, 4));
+SELECT t.eq('МСК 10.12 без расхода утром UTC: площадки B нет', (SELECT count(*) FROM opt.zone_spend WHERE campaign_id='ts1723362' AND stat_date='2026-12-10' AND zone_id='B'), 0::bigint);
+SELECT t.eq('МСК 10.12 итог = 0', (SELECT coalesce(sum(spend),0) FROM opt.zone_spend WHERE campaign_id='ts1723362' AND stat_date='2026-12-10'), 0::numeric);
+
+-- сутки Kadam и Remoby выбираются по Москве
+SELECT t.eq('kd_days: последний день — сегодня по Москве', (SELECT max(day) FROM opt.kd_days()), to_char((now() AT TIME ZONE 'Europe/Moscow')::date, 'YYYY-MM-DD'));
+SELECT t.eq('rm_days: последний день — сегодня по Москве', (SELECT max(day) FROM opt.rm_days()), to_char((now() AT TIME ZONE 'Europe/Moscow')::date, 'YYYY-MM-DD'));
+
+-- отчёт: без лендинга нет строк про прелендер и клики ленда
+SELECT t.eq('без кликов ленда кампания считается без лендинга', opt.campaign_has_lander('ts1723362'), false);
+SELECT opt.load_visits('ts1723362', current_date-1, '{"rows":[{"token_11":"A","token_2":"ts1723362","clicks":10,"lp_clicks":3}],"total":1}', 'token_11', 'token_2');
+SELECT t.eq('клик ленда есть: лендинг есть', opt.campaign_has_lander('ts1723362'), true);
+SELECT t.eq('текст отчёта учитывает лендинг', (SELECT prosrc LIKE '%opt.campaign_has_lander(p_campaign)%' FROM pg_proc WHERE oid='opt.daily_run_017(text)'::regprocedure), true);
+SELECT t.eq('для кампании без лендинга есть строка про оффер', (SELECT prosrc LIKE '%проверьте ссылку, оффер и постбэк%' FROM pg_proc WHERE oid='opt.daily_run_017(text)'::regprocedure), true);
