@@ -1,0 +1,39 @@
+-- 026: зона лида заполняется у уже записанного клика; сообщения называют трекер
+SELECT opt.sync_config('{"campaign_ids":"77","ts_campaign_ids":"1723313","mode":"shadow"}');
+
+-- преролл: лид записан без зоны (журнал конверсий Binom зону не отдаёт), затем то же событие пришло с зоной
+SELECT t.eq('ingest: лид без зоны записан', opt.ingest('L1','ts1723313','',now()-interval '1 hour','reg','c1',now()), 'ok');
+SELECT t.eq('ingest: у лида пустая зона', (SELECT zone_id FROM opt.click WHERE subid='L1'), '');
+SELECT t.eq('ingest: тот же лид с зоной записан', opt.ingest('L1','ts1723313','5035232',now()-interval '1 hour','reg','c1',now()), 'ok');
+SELECT t.eq('ingest: пустая зона лида заполнена', (SELECT zone_id FROM opt.click WHERE subid='L1'), '5035232');
+SELECT t.eq('ingest: событие не задвоено', (SELECT count(*) FROM opt.event WHERE subid='L1'), 1::bigint);
+
+-- заполненную зону пустая повторная запись не стирает, другую зону не переписывает
+SELECT opt.ingest('L1','ts1723313','',now()-interval '1 hour','reg','c1',now());
+SELECT t.eq('ingest: пустая зона не стирает заполненную', (SELECT zone_id FROM opt.click WHERE subid='L1'), '5035232');
+SELECT opt.ingest('L1','ts1723313','999',now()-interval '1 hour','reg','c1',now());
+SELECT t.eq('ingest: другая зона не переписывает заполненную', (SELECT zone_id FROM opt.click WHERE subid='L1'), '5035232');
+
+-- попандер: то же для обычной воронки
+SELECT t.eq('ingest: попандер, лид без зоны записан', opt.ingest('L2','77','',now(),'lead','c2',now()), 'ok');
+SELECT opt.ingest('L2','77','12',now(),'lead','c2',now());
+SELECT t.eq('ingest: попандер, зона лида заполнена', (SELECT zone_id FROM opt.click WHERE subid='L2'), '12');
+
+-- неподставленный макрос это не зона
+SELECT opt.ingest('L3','ts1723313','{adspot_id}',now()-interval '1 hour','reg','c3',now());
+SELECT t.eq('ingest: неподставленный макрос остаётся пустой зоной', (SELECT zone_id FROM opt.click WHERE subid='L3'), '');
+
+-- сообщения называют трекер, а не Keitaro
+SELECT t.eq('в строковых литералах функций opt нет слова Keitaro', (SELECT count(*) FROM pg_proc p WHERE p.pronamespace='opt'::regnamespace
+  AND regexp_replace(pg_get_functiondef(p.oid), '--[^\n]*', '', 'g') ~ '''[^'']*Keitaro[^'']*'''), 0::bigint);
+SELECT t.eq('в функциях opt слова Keitaro нет и в комментариях', (SELECT count(*) FROM pg_proc p WHERE p.pronamespace='opt'::regnamespace
+  AND pg_get_functiondef(p.oid) LIKE '%Keitaro%'), 0::bigint);
+SELECT t.eq('daily_run: три сообщения называют трекер', (SELECT prosrc LIKE '%Трекер не видит визитов большинства зон: проверьте макрос зоны в ссылке и сам трекер%'
+  AND prosrc LIKE '%их мало или трекер их не считает%' AND prosrc LIKE '%Трекер не видит визитов на $%s расхода%'
+  FROM pg_proc WHERE oid='opt.daily_run_017(text)'::regprocedure), true);
+SELECT t.eq('watchdog: устаревшие данные и незнакомый статус называют трекер', (SELECT prosrc LIKE '%(%s: %s, трекер: %s)%'
+  AND prosrc LIKE '%Трекер прислал незнакомый статус%' FROM pg_proc WHERE oid='opt.watchdog()'::regprocedure), true);
+SELECT t.eq('load_visits: клики ленда не загружены из трекера', (SELECT prosrc LIKE '%клики ленда из трекера не загружены%'
+  FROM pg_proc WHERE oid='opt.load_visits(text,date,jsonb,text,text)'::regprocedure), true);
+SELECT t.eq('ingest_batch: неожиданный ответ трекера', (SELECT prosrc LIKE '%Трекер: неожиданный ответ%'
+  FROM pg_proc WHERE oid='opt.ingest_batch(jsonb,text,text)'::regprocedure), true);
