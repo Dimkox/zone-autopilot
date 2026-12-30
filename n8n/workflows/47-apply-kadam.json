@@ -1,0 +1,257 @@
+{
+  "id": "zaApplyKd0000001",
+  "name": "47 Применение: Kadam, ставки площадок",
+  "active": true,
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "3-59/10 * * * *"
+            }
+          ]
+        }
+      },
+      "id": "kda-sched",
+      "name": "Каждые 10 минут",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "kda-manual",
+      "name": "Запустить сейчас",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        180
+      ]
+    },
+    {
+      "id": "kda-key",
+      "name": "Ключ задан",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        240,
+        80
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "version": 2,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c",
+              "leftValue": "={{ ($env.KADAM_API_KEY || '').trim() }}",
+              "rightValue": "",
+              "operator": {
+                "type": "string",
+                "operation": "notEmpty"
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT decision_id, campaign_id, net_id, zone_id, bid, day_from, day_to FROM opt.kd_claim(40)",
+        "options": {}
+      },
+      "id": "kda-claim",
+      "name": "Взять из очереди",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        460,
+        80
+      ],
+      "alwaysOutputData": true,
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      }
+    },
+    {
+      "id": "kda-if",
+      "name": "Есть что применять",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        680,
+        80
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "version": 2,
+            "leftValue": "",
+            "caseSensitive": true,
+            "typeValidation": "strict"
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c",
+              "leftValue": "={{ !!$json.decision_id }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Запись ставок площадок Kadam. Сюда попадают только решения, выданные opt.kd_claim: режим auto, сеть kadam, оплата за клик (CPC).\n// В режиме shadow очередь пуста: в сеть ничего не пишется. Отключение и возврат площадок здесь не выполняются.\n// Ставка площадки: PUT /stats/sites/bids {\"campaignIds\":[id],\"bids\":[{\"zones\":[N],\"bid\":\"0.0018\"}]}. Ставка — текст с числом, не множитель.\n// После записи контрольное чтение: POST /stats/sites, сутки по Москве (timezone +3, как в сборщике), только площадки со ставкой (view = bids).\n// Ставка считается применённой, только если чтение показало её: решает opt.kd_finish.\n// Пауза 300 мс перед запросом; при 429 ждём Retry-After (не дольше конца времени узла). Сетевая ошибка — сразу в kd_finish: решение вернётся в очередь.\n// Узел Code в n8n ограничен 300 секундами (N8N_RUNNERS_TASK_TIMEOUT), за запуск узел получает до 40 решений (kd_claim).\n// Решение начинается, только если на него есть время: запись и контрольное чтение длятся до 30 секунд каждое.\n// Когда бюджет времени вышел, узел останавливается. Решения, до которых не дошла очередь, остаются в состоянии sending:\n// kd_claim вернёт их в очередь через 15 минут, попытка при этом не расходуется.\nconst deadline = Date.now() + 230000;\nconst ONE = 61000; // пауза, запись и контрольное чтение при самой медленной сети\nconst base = ($env.KADAM_API_URL || 'https://partners.kadam.net/api/v1').replace(/\\/+$/, '');\nconst key = ($env.KADAM_API_KEY || '').trim();\nconst headers = { Authorization: 'Bearer ' + key, Accept: 'application/json', 'Content-Type': 'application/json' };\nconst sleep = ms => new Promise(r => setTimeout(r, ms));\nasync function call(method, path, body) {\n  for (let attempt = 1; ; attempt++) {\n    await sleep(300);\n    let resp;\n    try {\n      resp = await this.helpers.httpRequest({ method, url: base + path, headers, body, json: true, timeout: 30000, returnFullResponse: true, ignoreHttpStatusErrors: true });\n    } catch (e) {\n      return { status: null, body: { msg: String(e.message || e).slice(0, 200) } };\n    }\n    if (resp.statusCode === 429 && attempt < 3) {\n      // ждём Retry-After, но не дольше конца времени узла: тогда 429 возвращается как есть, решение вернётся в очередь\n      let ra = Number((resp.headers || {})['retry-after'] || 1);\n      if (!(ra > 0)) ra = 1;\n      if (Date.now() + Math.min(ra, 60) * 1000 <= deadline) { await sleep(Math.min(ra, 60) * 1000); continue; }\n    }\n    let b = resp.body;\n    if (typeof b === 'string') { try { b = JSON.parse(b); } catch { b = { msg: b.slice(0, 200) }; } }\n    return { status: resp.statusCode, body: b ?? {} };\n  }\n}\n// сутки из kd_claim приходят текстом YYYY-MM-DD; на случай даты Postgres (объект Date по времени контейнера) берутся её поля:\n// полночь Москвы в toISOString — уже другие сутки\nconst day = d => d instanceof Date ? [d.getFullYear(), String(d.getMonth() + 1).padStart(2, '0'), String(d.getDate()).padStart(2, '0')].join('-') : String(d).slice(0, 10);\nconst out = [];\nfor (const it of $input.all()) {\n  if (Date.now() + ONE > deadline) break;\n  const q = it.json;\n  if (!q.decision_id) continue;\n  const w = await call.call(this, 'PUT', '/stats/sites/bids', { campaignIds: [Number(q.net_id)], bids: [{ zones: [Number(q.zone_id)], bid: String(q.bid) }] });\n  let v = { status: null, body: {} };\n  if (w.status >= 200 && w.status < 300) {\n    v = await call.call(this, 'POST', '/stats/sites', { page: 1, perPage: 500, filters: { campaignIds: [Number(q.net_id)], dateFrom: day(q.day_from), dateTo: day(q.day_to), timezone: 3, view: 'bids' } });\n  }\n  out.push({ json: { decision_id: q.decision_id, code: w.status, reply: w.body, verify: v.status === 200 ? v.body : { verify_status: v.status } } });\n}\nreturn out;\n"
+      },
+      "id": "kda-write",
+      "name": "Записать ставку в Kadam и проверить",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        900,
+        0
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT opt.kd_finish($1::bigint, $2::int, $3::jsonb, $4::jsonb) AS result",
+        "options": {
+          "queryReplacement": "={{ [$json.decision_id, $json.code, JSON.stringify($json.reply ?? {}), JSON.stringify($json.verify ?? {})] }}"
+        }
+      },
+      "id": "kda-finish",
+      "name": "Зафиксировать результат",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        1120,
+        0
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "content": "## Применение в Kadam: ставки площадок (оплата за клик)\nОчередь → запись → контрольное чтение → фиксация, как в воркфлоу 46.\nСюда попадают только решения «ставка площадки», выданные opt.kd_claim: режим auto, сеть Kadam, оплата CPC. В режиме shadow очередь пуста, в сеть ничего не идёт.\nСтавка площадки: PUT /stats/sites/bids. Контрольное чтение: POST /stats/sites по московским суткам (timezone +3), только площадки со ставкой. Применённой ставку считает opt.kd_finish, когда чтение показало её.\nОтключение и возврат площадок в Kadam автопилот по-прежнему не выполняет.",
+        "width": 560,
+        "height": 240
+      },
+      "id": "kda-note",
+      "name": "О воркфлоу",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -220
+      ]
+    }
+  ],
+  "connections": {
+    "Каждые 10 минут": {
+      "main": [
+        [
+          {
+            "node": "Ключ задан",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Запустить сейчас": {
+      "main": [
+        [
+          {
+            "node": "Ключ задан",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Ключ задан": {
+      "main": [
+        [
+          {
+            "node": "Взять из очереди",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Взять из очереди": {
+      "main": [
+        [
+          {
+            "node": "Есть что применять",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть что применять": {
+      "main": [
+        [
+          {
+            "node": "Записать ставку в Kadam и проверить",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        []
+      ]
+    },
+    "Записать ставку в Kadam и проверить": {
+      "main": [
+        [
+          {
+            "node": "Зафиксировать результат",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Moscow",
+    "saveDataSuccessExecution": "all",
+    "saveDataErrorExecution": "all",
+    "saveManualExecutions": false,
+    "executionTimeout": 1500,
+    "errorWorkflow": "zaErrors00000001"
+  }
+}
