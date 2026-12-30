@@ -171,7 +171,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "parameters": {
-        "jsCode": "const zt = $env.BINOM_ZONE_TOKEN || 'token_1';\nconst ct = $env.BINOM_CAMPAIGN_TOKEN || 'token_2';\n// Kadam (источник Binom Kadam_9): зона = token_1 (site_id), кампания сети = token_3 (campaign_id). token_2 там = ad_id\nconst kzt = $env.KADAM_BINOM_ZONE_TOKEN || 'token_1';\nconst kct = $env.KADAM_BINOM_CAMPAIGN_TOKEN || 'token_3';\nconst rzt = $env.REMOBY_BINOM_ZONE_TOKEN || 'token_1';\nconst rct = $env.REMOBY_BINOM_CAMPAIGN_TOKEN || 'token_6';\nconst cmap = new Map();\nfor (const pair of String($env.BINOM_CAMPAIGN_MAP || '').split(',').map(s => s.trim()).filter(Boolean)) {\n  const i = pair.indexOf(':');\n  if (i > 0) cmap.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());\n}\nconst shortKey = t => { const m = String(t).match(/^token_(\\d+)$/i); return m ? 't' + m[1] : null; };\nconst tok = (r, t) => {\n  if (r[t] !== undefined && r[t] !== null) return String(r[t]);\n  const sk = shortKey(t);\n  if (sk && r[sk] !== undefined && r[sk] !== null) return String(r[sk]);\n  if (r.tokens && typeof r.tokens === 'object') {\n    if (r.tokens[t] != null) return String(r.tokens[t]);\n    if (sk && r.tokens[sk] != null) return String(r.tokens[sk]);\n    const idx = t.replace(/^token_/i, '');\n    if (r.tokens[idx] != null) return String(r.tokens[idx]);\n  }\n  return '';\n};\nconst rows = [];\nlet seen = 0, withoutId = 0, withoutStatus = 0;\nfor (const item of $input.all()) {\n  let raw = item.json;\n  // Ответ не похож на журнал конверсий: остановить загрузку. Пустой список дошёл бы до mark_events_loaded(), и данные считались бы свежими\n  if (raw === null || raw === undefined || (typeof raw === 'string' && raw.trim() === '')) throw new Error('Binom: пустой ответ журнала конверсий');\n  if (typeof raw === 'string') throw new Error('Binom: журнал конверсий пришёл текстом, а не JSON: ' + raw.slice(0, 200));\n  if (typeof raw !== 'object') throw new Error('Binom: журнал конверсий пришёл в неожиданном виде: ' + String(raw).slice(0, 200));\n  if (!Array.isArray(raw) && raw.error !== undefined && !('click_id' in raw || 'clickid' in raw || 'sub_id' in raw)) {\n    throw new Error('Binom: журнал конверсий вернул ошибку: ' + JSON.stringify(raw.error).slice(0, 300));\n  }\n  // /public/api/v1/conversions отдаёт {rows: [...], pageInfo}. /conversion/list на этом трекере всегда пуст (30.12.2026).\n  if (!Array.isArray(raw) && Array.isArray(raw.rows)) {\n    if (raw.pageInfo && raw.pageInfo.hasNextPage) throw new Error('Binom: журнал конверсий не поместился на одну страницу, часть конверсий не прочитана');\n    raw = raw.rows;\n  }\n  const list = Array.isArray(raw) ? raw : (Object.keys(raw).length === 0 ? [] : [raw]);\n  for (const r of list) {\n    if (!r || typeof r !== 'object' || Array.isArray(r)) throw new Error('Binom: строка журнала не объект: ' + JSON.stringify(r).slice(0, 200));\n    seen++;\n    // в /conversions нет click_id: id строки и есть номер клика\n    const subId = String(r.click_id ?? r.clickid ?? r.sub_id ?? r.clickId ?? (r.conversed_at !== undefined ? r.id : '') ?? '').trim();\n    if (!subId) { withoutId++; continue; }\n    if (r.status === undefined || r.status === null || String(r.status).trim() === '') withoutStatus++;\n    const status = String(r.status ?? r.cnv_status ?? 'lead').trim().toLowerCase() || 'lead';\n    const clickDt = r.click_time ?? r.click_datetime ?? r.clickDate ?? (r.conversed_at !== undefined ? r.clicked_at : '') ?? '';\n    const pbDt = r.postback_time ?? r.postback_datetime ?? r.conversed_at ?? r.date ?? r.created_at ?? clickDt ?? '';\n    const convId = String(r.id ?? r.conversion_id ?? r.cnv_id ?? (subId + ':' + status + ':' + pbDt)).trim();\n    const bId = String(r.campaign_id ?? r.campaignId ?? ((String(r.campaign ?? '').match(/\\(id:(\\d+)\\)/) || [])[1] ?? '')).trim();\n    const mapped = bId && cmap.has(bId) ? cmap.get(bId) : '';\n    const isKadam = /^kd/i.test(mapped) || /kadam/i.test(String(r.traffic_source ?? r.trafficSource ?? ''));\n    // Remoby (источник Binom Remoby_9): зона = token_1 (TrafficUnitID), кампания сети = token_6 (CampaignID). token_1 там = TrafficUnitID\n    const isRemoby = !isKadam && (/^rm/i.test(mapped) || /remoby/i.test(String(r.traffic_source ?? r.trafficSource ?? '')));\n    let camp;\n    if (isKadam) {\n      camp = mapped || tok(r, kct);\n    } else if (isRemoby) {\n      camp = mapped || tok(r, rct);\n    } else {\n      camp = tok(r, ct);\n      if (!camp && mapped) camp = mapped;\n    }\n    rows.push({\n      conversion_id: convId,\n      sub_id: subId,\n      status,\n      click_datetime: clickDt ? String(clickDt) : '',\n      postback_datetime: pbDt ? String(pbDt) : '',\n      revenue: r.payout ?? r.revenue ?? null,\n      [zt]: isKadam ? tok(r, kzt) : isRemoby ? tok(r, rzt) : tok(r, zt),\n      [ct]: camp,\n    });\n  }\n}\n// ни одного номера клика или ни одного статуса: у Binom изменился формат ответа, «лиды» из пустых полей писать нельзя\nif (seen > 0 && withoutId === seen) throw new Error('Binom: ни в одной строке журнала нет click_id. Формат ответа изменился');\nif (rows.length > 0 && withoutStatus === rows.length) throw new Error('Binom: ни в одной строке журнала нет статуса. Формат ответа изменился');\nreturn [{ json: { rows } }];"
+        "jsCode": "const zt = $env.BINOM_ZONE_TOKEN || 'token_1';\nconst ct = $env.BINOM_CAMPAIGN_TOKEN || 'token_2';\n// Kadam (источник Binom Kadam_9): зона = token_1 (site_id), кампания сети = token_3 (campaign_id). token_2 там = ad_id\nconst kzt = $env.KADAM_BINOM_ZONE_TOKEN || 'token_1';\nconst kct = $env.KADAM_BINOM_CAMPAIGN_TOKEN || 'token_3';\nconst rzt = $env.REMOBY_BINOM_ZONE_TOKEN || 'token_1';\nconst rct = $env.REMOBY_BINOM_CAMPAIGN_TOKEN || 'token_6';\nconst cmap = new Map();\nfor (const pair of String($env.BINOM_CAMPAIGN_MAP || '').split(',').map(s => s.trim()).filter(Boolean)) {\n  const i = pair.indexOf(':');\n  if (i > 0) cmap.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());\n}\nconst shortKey = t => { const m = String(t).match(/^token_(\\d+)$/i); return m ? 't' + m[1] : null; };\nconst tok = (r, t) => {\n  if (r[t] !== undefined && r[t] !== null) return String(r[t]);\n  const sk = shortKey(t);\n  if (sk && r[sk] !== undefined && r[sk] !== null) return String(r[sk]);\n  if (r.tokens && typeof r.tokens === 'object') {\n    if (r.tokens[t] != null) return String(r.tokens[t]);\n    if (sk && r.tokens[sk] != null) return String(r.tokens[sk]);\n    const idx = t.replace(/^token_/i, '');\n    if (r.tokens[idx] != null) return String(r.tokens[idx]);\n  }\n  return '';\n};\nconst rows = [];\nlet seen = 0, withoutId = 0, withoutStatus = 0;\nfor (const item of $input.all()) {\n  let raw = item.json;\n  // Ответ не похож на журнал конверсий: остановить загрузку. Пустой список дошёл бы до mark_events_loaded(), и данные считались бы свежими\n  if (raw === null || raw === undefined || (typeof raw === 'string' && raw.trim() === '')) throw new Error('Binom: пустой ответ журнала конверсий');\n  if (typeof raw === 'string') throw new Error('Binom: журнал конверсий пришёл текстом, а не JSON: ' + raw.slice(0, 200));\n  if (typeof raw !== 'object') throw new Error('Binom: журнал конверсий пришёл в неожиданном виде: ' + String(raw).slice(0, 200));\n  if (!Array.isArray(raw) && raw.error !== undefined && !('click_id' in raw || 'clickid' in raw || 'sub_id' in raw)) {\n    throw new Error('Binom: журнал конверсий вернул ошибку: ' + JSON.stringify(raw.error).slice(0, 300));\n  }\n  // /public/api/v1/conversions отдаёт {rows: [...], pageInfo}. /conversion/list на этом трекере всегда пуст (30.12.2026).\n  if (!Array.isArray(raw) && Array.isArray(raw.rows)) {\n    if (raw.pageInfo && raw.pageInfo.hasNextPage) throw new Error('Binom: журнал конверсий не поместился на одну страницу, часть конверсий не прочитана');\n    raw = raw.rows;\n  }\n  const list = Array.isArray(raw) ? raw : (Object.keys(raw).length === 0 ? [] : [raw]);\n  for (const r of list) {\n    if (!r || typeof r !== 'object' || Array.isArray(r)) throw new Error('Binom: строка журнала не объект: ' + JSON.stringify(r).slice(0, 200));\n    seen++;\n    // в /conversions нет click_id: id строки и есть номер клика\n    const subId = String(r.click_id ?? r.clickid ?? r.sub_id ?? r.clickId ?? (r.conversed_at !== undefined ? r.id : '') ?? '').trim();\n    if (!subId) { withoutId++; continue; }\n    if (r.status === undefined || r.status === null || String(r.status).trim() === '') withoutStatus++;\n    const status = String(r.status ?? r.cnv_status ?? 'lead').trim().toLowerCase() || 'lead';\n    const clickDt = r.click_time ?? r.click_datetime ?? r.clickDate ?? (r.conversed_at !== undefined ? r.clicked_at : '') ?? '';\n    const pbDt = r.postback_time ?? r.postback_datetime ?? r.conversed_at ?? r.date ?? r.created_at ?? clickDt ?? '';\n    const convId = String(r.id ?? r.conversion_id ?? r.cnv_id ?? (subId + ':' + status + ':' + pbDt)).trim();\n    const bId = String(r.campaign_id ?? r.campaignId ?? ((String(r.campaign ?? '').match(/\\(id:(\\d+)\\)/) || [])[1] ?? '')).trim();\n    const mapped = bId && cmap.has(bId) ? cmap.get(bId) : '';\n    const isKadam = /^kd/i.test(mapped) || /kadam/i.test(String(r.traffic_source ?? r.trafficSource ?? ''));\n    // Remoby (источник Binom Remoby_9): зона = token_1 (TrafficUnitID), кампания сети = token_6 (CampaignID). token_1 там = TrafficUnitID\n    const isRemoby = !isKadam && (/^rm/i.test(mapped) || /remoby/i.test(String(r.traffic_source ?? r.trafficSource ?? '')));\n    let camp;\n    if (isKadam) {\n      camp = mapped || tok(r, kct);\n    } else if (isRemoby) {\n      camp = mapped || tok(r, rct);\n    } else {\n      camp = tok(r, ct);\n      if (!camp && mapped) camp = mapped;\n    }\n    // binom_campaign_id: по номеру кампании Binom узел «Зона лида» найдёт зону клика, в самом журнале конверсий зоны нет\n    rows.push({\n      binom_campaign_id: bId,\n      conversion_id: convId,\n      sub_id: subId,\n      status,\n      click_datetime: clickDt ? String(clickDt) : '',\n      postback_datetime: pbDt ? String(pbDt) : '',\n      revenue: r.payout ?? r.revenue ?? null,\n      [zt]: isKadam ? tok(r, kzt) : isRemoby ? tok(r, rzt) : tok(r, zt),\n      [ct]: camp,\n    });\n  }\n}\n// ни одного номера клика или ни одного статуса: у Binom изменился формат ответа, «лиды» из пустых полей писать нельзя\nif (seen > 0 && withoutId === seen) throw new Error('Binom: ни в одной строке журнала нет click_id. Формат ответа изменился');\nif (rows.length > 0 && withoutStatus === rows.length) throw new Error('Binom: ни в одной строке журнала нет статуса. Формат ответа изменился');\nreturn [{ json: { rows } }];"
       },
       "id": "zaBinom-normc",
       "position": [
@@ -309,7 +309,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "parameters": {
-        "jsCode": "const days = $('Есть дни').all().map(i => i.json.day).filter(Boolean);\nconst cmap = new Map();\nfor (const pair of String($env.BINOM_CAMPAIGN_MAP || '').split(',').map(s => s.trim()).filter(Boolean)) {\n  const i = pair.indexOf(':');\n  if (i > 0) cmap.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());\n}\nlet bIds = [...cmap.keys()];\nif (!bIds.length) {\n  bIds = $input.all()\n    .map(i => i.json)\n    .filter(c => c && c.id !== 'totals' && !c.is_deleted && c.id != null)\n    .map(c => String(c.id));\n}\nconst out = [];\nfor (const day of days) {\n  for (const bId of bIds) {\n    const net = cmap.get(bId) || '';\n    // Kadam: группировка по token_1 (site_id), даже если для TrafficStars задан другой токен зоны\n    // Remoby: группировка по token_1 (TrafficUnitID)\n    const zoneToken = /^kd/i.test(net) ? ($env.KADAM_BINOM_ZONE_TOKEN || 'token_1')\n      : /^rm/i.test(net) ? ($env.REMOBY_BINOM_ZONE_TOKEN || 'token_1')\n      : ($env.BINOM_ZONE_TOKEN || 'token_1');\n    out.push({ json: { day, binom_campaign_id: bId, net_campaign_id: net, zone_token: zoneToken } });\n  }\n}\nreturn out;"
+        "jsCode": "const days = $('Есть дни').all().map(i => i.json.day).filter(Boolean);\nconst cmap = new Map();\nfor (const pair of String($env.BINOM_CAMPAIGN_MAP || '').split(',').map(s => s.trim()).filter(Boolean)) {\n  const i = pair.indexOf(':');\n  if (i > 0) cmap.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());\n}\nlet bIds = [...cmap.keys()];\nif (!bIds.length) {\n  bIds = $input.all()\n    .map(i => i.json)\n    .filter(c => c && c.id !== 'totals' && !c.is_deleted && c.id != null)\n    .map(c => String(c.id));\n}\nconst out = [];\nfor (const day of days) {\n  for (const bId of bIds) {\n    const net = cmap.get(bId) || '';\n    // Kadam: группировка по token_1 (site_id), даже если для TrafficStars задан другой токен зоны\n    // Remoby: группировка по token_1 (TrafficUnitID)\n    const zoneToken = /^kd/i.test(net) ? ($env.KADAM_BINOM_ZONE_TOKEN || 'token_1')\n      : /^rm/i.test(net) ? ($env.REMOBY_BINOM_ZONE_TOKEN || 'token_1')\n      : ($env.BINOM_ZONE_TOKEN || 'token_1');\n    // Сутки отчёта трекера совпадают с сутками сети, иначе «вчера» у сети и у трекера — разные сутки.\n    // TrafficStars считает сутки по UTC (BINOM_TIMEZONE_TRAFFICSTARS), остальные сети — по BINOM_TIMEZONE.\n    const timezone = /^ts/i.test(net) ? ($env.BINOM_TIMEZONE_TRAFFICSTARS || 'UTC') : ($env.BINOM_TIMEZONE || 'Europe/Moscow');\n    out.push({ json: { day, binom_campaign_id: bId, net_campaign_id: net, zone_token: zoneToken, timezone } });\n  }\n}\nreturn out;"
       },
       "id": "zaBinom-pairs",
       "position": [
@@ -343,7 +343,7 @@
             },
             {
               "name": "timezone",
-              "value": "Europe/Moscow"
+              "value": "={{ $json.timezone || $env.BINOM_TIMEZONE || 'Europe/Moscow' }}"
             },
             {
               "name": "sortColumn",
@@ -435,6 +435,200 @@
         2640,
         300
       ]
+    },
+    {
+      "name": "Зоны лидов в базе",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "id": "zaBinom-knownzones",
+      "position": [
+        820,
+        520
+      ],
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT coalesce(jsonb_agg(DISTINCT k.subid), '[]'::jsonb) AS subids FROM opt.click k WHERE k.zone_id <> '' AND k.subid IN (SELECT jsonb_array_elements_text($1::jsonb))",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($('Нормализовать конверсии').first().json.rows || []).map(r => r.sub_id)] }}"
+        }
+      },
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
+        }
+      }
+    },
+    {
+      "name": "Кому нужна зона",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "id": "zaBinom-needzone",
+      "position": [
+        1020,
+        520
+      ],
+      "parameters": {
+        "jsCode": "// Зона лида: журнал конверсий Binom её не отдаёт. Зона есть в отчёте кампании по зонам за три секунды вокруг клика,\n// поэтому для каждого лида без зоны (в ответе и в базе) готовится один такой отчёт.\nconst zt = $env.BINOM_ZONE_TOKEN || 'token_1';\nconst ct = $env.BINOM_CAMPAIGN_TOKEN || 'token_2';\nconst kzt = $env.KADAM_BINOM_ZONE_TOKEN || 'token_1';\nconst rzt = $env.REMOBY_BINOM_ZONE_TOKEN || 'token_1';\nconst rows = $('Нормализовать конверсии').first().json.rows || [];\nconst known = new Set($input.first().json.subids || []);\n// Журнал конверсий и отчёт за секунды запрашиваются в одном времени суток (Europe/Moscow), поэтому сдвиг — арифметика строк.\nconst shifted = (t, seconds) => {\n  const d = new Date(t.replace(' ', 'T') + 'Z');\n  d.setUTCSeconds(d.getUTCSeconds() + seconds);\n  return d.toISOString().slice(0, 19).replace('T', ' ');\n};\nconst out = [];\nfor (let i = 0; i < rows.length; i++) {\n  const r = rows[i];\n  if (String(r[zt] || '').trim() || known.has(r.sub_id)) continue;\n  const t = String(r.click_datetime || '').trim();\n  const bId = String(r.binom_campaign_id || '').trim();\n  if (!bId || !/^\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2}$/.test(t)) continue;\n  const net = String(r[ct] || '');\n  const zone_token = /^kd/i.test(net) ? kzt : /^rm/i.test(net) ? rzt : zt;\n  out.push({ json: { lookup: true, i, sub_id: r.sub_id, binom_campaign_id: bId, zone_token, from: shifted(t, -1), to: shifted(t, 1) } });\n}\n// Без одного элемента узел не выполняется и события не запишутся: поэтому пустой список идёт с lookup=false\nif (!out.length) out.push({ json: { lookup: false } });\nreturn out;"
+      }
+    },
+    {
+      "name": "Есть лиды без зоны",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "id": "zaBinom-ifzone",
+      "position": [
+        1220,
+        520
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "loose",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.lookup === true }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "name": "Зона лида",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "id": "zaBinom-zone",
+      "position": [
+        1420,
+        520
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.BINOM_URL.replace(/\\/+$/, '') }}/public/api/v1/report/campaign",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "datePreset",
+              "value": "custom_time"
+            },
+            {
+              "name": "dateFrom",
+              "value": "={{ $json.from }}"
+            },
+            {
+              "name": "dateTo",
+              "value": "={{ $json.to }}"
+            },
+            {
+              "name": "timezone",
+              "value": "Europe/Moscow"
+            },
+            {
+              "name": "sortColumn",
+              "value": "clicks"
+            },
+            {
+              "name": "sortType",
+              "value": "desc"
+            },
+            {
+              "name": "ids[]",
+              "value": "={{ $json.binom_campaign_id }}"
+            },
+            {
+              "name": "groupings[]",
+              "value": "={{ $json.zone_token || $env.BINOM_ZONE_TOKEN || 'token_1' }}"
+            },
+            {
+              "name": "limit",
+              "value": "50"
+            },
+            {
+              "name": "offset",
+              "value": "0"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 30000,
+          "batching": {
+            "batch": {
+              "batchSize": 1,
+              "batchInterval": 300
+            }
+          },
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "proxy": "={{ ($env.BINOM_PROXY || '').trim() }"
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "zaBinom000000001",
+          "name": "Binom API"
+        }
+      }
+    },
+    {
+      "name": "Поставить зона",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "id": "zaBinom-setzone",
+      "position": [
+        1620,
+        520
+      ],
+      "parameters": {
+        "jsCode": "// Зона лида — из отчёта кампании за три секунды вокруг клика. Она присваивается, только если в отчёте ровно одна зона с лидом.\n// Если зон с лидом несколько или отчёт не пришёл, зона остаётся пустой: лид будет проверен в следующем запуске.\nconst zt = $env.BINOM_ZONE_TOKEN || 'token_1';\nconst rows = $('Нормализовать конверсии').first().json.rows || [];\nconst wanted = $('Кому нужна зона').all().map(i => i.json).filter(j => j.lookup === true);\nconst got = $input.all().map(i => i.json);\nlet found = 0, unclear = 0, failed = 0;\nfor (let k = 0; k < wanted.length; k++) {\n  const w = wanted[k], body = got[k] && got[k].body;\n  if (!body || !Array.isArray(body.report)) { failed++; continue; }\n  const withLead = body.report.filter(r => r && r.id !== 'totals' && Number(r.leads) > 0);\n  if (withLead.length !== 1) { unclear++; continue; }\n  const zone = String(withLead[0].name ?? '').trim();\n  if (!zone || !rows[w.i]) { unclear++; continue; }\n  rows[w.i][zt] = zone;\n  found++;\n}\nconsole.log('Binom: зона лида найдена ' + found + ' из ' + wanted.length + (unclear ? ', неоднозначно ' + unclear : '') + (failed ? ', без ответа ' + failed : ''));\nreturn [{ json: { rows } }];"
+      }
+    },
+    {
+      "name": "Зона не нужна",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "id": "zaBinom-nozone",
+      "position": [
+        1420,
+        700
+      ],
+      "parameters": {
+        "jsCode": "// Поиска зоны не было: все лиды журнала уже с зоной. События записываются как есть\nreturn [{ json: { rows: $('Нормализовать конверсии').first().json.rows || [] } }];"
+      }
+    },
+    {
+      "id": "bn-note",
+      "name": "О воркфлоу",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        0,
+        40
+      ],
+      "parameters": {
+        "width": 1500,
+        "height": 180,
+        "content": "## Сбор Binom\nТолько чтение, /public/api/v1. Лиды: /conversions. Визиты по зонам: /report/campaign с группировкой по токену зоны.\nЗона лида: журнал конверсий её не отдаёт. Для лида без зоны берётся отчёт кампании за три секунды вокруг клика: зона присваивается, если в отчёте одна зона с лидом. Иначе зона остаётся пустой до следующего запуска.\nСутки отчёта совпадают с сутками сети: TrafficStars — UTC (BINOM_TIMEZONE_TRAFFICSTARS), остальные сети — BINOM_TIMEZONE."
+      }
     }
   ],
   "connections": {
@@ -497,7 +691,7 @@
       "main": [
         [
           {
-            "node": "Записать события",
+            "node": "Зоны лидов в базе",
             "type": "main",
             "index": 0
           }
@@ -586,6 +780,79 @@
         [
           {
             "node": "Записать клики ленда",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Зоны лидов в базе": {
+      "main": [
+        [
+          {
+            "node": "Кому нужна зона",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Кому нужна зона": {
+      "main": [
+        [
+          {
+            "node": "Есть лиды без зоны",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Есть лиды без зоны": {
+      "main": [
+        [
+          {
+            "node": "Зона лида",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Зона не нужна",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Зона лида": {
+      "main": [
+        [
+          {
+            "node": "Поставить зона",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Поставить зона": {
+      "main": [
+        [
+          {
+            "node": "Записать события",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Зона не нужна": {
+      "main": [
+        [
+          {
+            "node": "Записать события",
             "type": "main",
             "index": 0
           }

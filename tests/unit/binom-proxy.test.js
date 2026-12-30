@@ -78,7 +78,7 @@ test('n8n Binom requests use BINOM_PROXY while other workflows do not', () => {
     const raw = fs.readFileSync(path.join(dir, name), 'utf8');
     if (name === '10-collect-binom.json') {
       const nodes = JSON.parse(raw).nodes.filter(n => n.type === 'n8n-nodes-base.httpRequest');
-      assert.equal(nodes.length, 3);
+      assert.deepEqual(nodes.map(n => n.name).sort(), ['Журнал конверсий Binom', 'Зона лида', 'Отчёт по зонам Binom', 'Список кампаний Binom']);
       for (const n of nodes) assert.match(n.parameters.options.proxy, /BINOM_PROXY/);
     } else {
       assert.equal(raw.includes('BINOM_PROXY'), false, name);
