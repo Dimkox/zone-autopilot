@@ -409,8 +409,8 @@
       ],
       "parameters": {
         "width": 520,
-        "height": 190,
-        "content": "## Сбор TrafficStars (только чтение)\nКэширует access_token (TTL 24ч) и сохраняет ротированный refresh_token в opt.net_token.\nЧитает расход по площадкам (/v1.1/advertiser/custom/report/by-spot) и карточку кампании (/v1.1/campaigns/{id}).\nКарточка: до трёх попыток; непрочитанная карточка не мешает отметить расход загруженным (сообщение warn раз в день).\nФлаги ограничений креативов (/v2/banners): снимок раз в час в opt.ts_banner_flags, изменения — в историю и в Telegram.\nНазвания флагов — в opt.ts_flag_ref: у сети нет справочника, незнакомые ID помечены «название неизвестно».\nЗаписи в TrafficStars (ставки, паузы, исключения) здесь нет."
+        "height": 250,
+        "content": "## Сбор TrafficStars (только чтение)\nКэширует access_token (TTL 24ч) и сохраняет ротированный refresh_token в opt.net_token.\nЧитает расход по площадкам (/v1.1/advertiser/custom/report/by-spot) и карточку кампании (/v1.1/campaigns/{id}).\nКарточка: до трёх попыток; непрочитанная карточка не мешает отметить расход загруженным (сообщение warn раз в день).\nФлаги ограничений креативов (/v2/banners): снимок раз в час в opt.ts_banner_flags, изменения — в историю и в Telegram.\nНазвания флагов — в opt.ts_flag_ref: у сети нет справочника, незнакомые ID помечены «название неизвестно».\nЗаписи в TrafficStars (ставки, паузы, исключения) здесь нет.\nПочасовой расход (/v2/campaigns/statistics, group_by=hour, часы UTC) → сутки по Москве: расход площадки за сутки UTC делится между сутками МСК по долям часов кампании."
       }
     },
     {
@@ -467,6 +467,43 @@
         "query": "SELECT opt.load_ts_banner_flags($1, $2::jsonb) AS banners",
         "options": {
           "queryReplacement": "={{ [$json.campaign_id, JSON.stringify($json)] }}"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "// Только чтение. Почасовой расход кампаний TrafficStars: POST /v2/campaigns/statistics, group_by=hour.\n// Часы приходят в UTC. Из них SQL собирает сутки по Москве (opt.rebuild_ts_msk): сутки МСК D = часы UTC D-1 21:00 .. D 20:59.\n// Отчёт по площадкам даёт только сутки UTC, группировки «час + площадка» у API нет.\n// Период: 31 день назад .. завтра, чтобы покрыть все сутки UTC, которые читает отчёт по площадкам.\nconst token = $('Актуальный токен').first().json.access_token;\nconst tsBase = ($env.TRAFFICSTARS_API_URL || 'https://api.trafficstars.com').replace(/\\/+$/, '');\nconst sleep = ms => new Promise(r => setTimeout(r, ms));\nconst ids = String($env.TRAFFICSTARS_CAMPAIGN_IDS || '').split(',').map(s => s.trim()).filter(Boolean);\nconst fmt = d => d.toISOString().slice(0, 10);\nconst now = new Date();\n// Почасовая группировка принимает период не больше недели (иначе HTTP 400). Период 31 день читается кусками по 7 дней.\nconst DAY = 86400000;\nconst ranges = [];\nfor (let start = now.getTime() - 31 * DAY; start <= now.getTime() + DAY; start += 7 * DAY) {\n  ranges.push([fmt(new Date(start)), fmt(new Date(Math.min(start + 6 * DAY, now.getTime() + DAY)))]);\n}\nconst deadline = Date.now() + 230000;\nconst hours = [];\nfor (const id of ids) {\n  if (Date.now() > deadline) { hours.push({ campaign_id: 'ts' + id, ok: false, error: 'время узла вышло' }); continue; }\n  const data = [];\n  let last = null;\n  for (const [from, to] of ranges) {\n    let part = null;\n    last = null;\n    for (let attempt = 1; attempt <= 3; attempt++) {\n      await sleep(300);\n      try {\n        const body = await this.helpers.httpRequest({ method: 'POST', url: tsBase + '/v2/campaigns/statistics', json: true, timeout: 30000,\n          headers: { Authorization: 'Bearer ' + token, Accept: 'application/json', 'Content-Type': 'application/json' },\n          body: { date_from: from, date_to: to, campaigns: [Number(id)], group_by: 'hour' } });\n        if (!body || !Array.isArray(body.data)) throw new Error('ответ без data');\n        part = body.data;\n        last = null;\n        break;\n      } catch (e) {\n        last = String(e && e.message || e).slice(0, 200);\n        await sleep(1000 * attempt);\n      }\n    }\n    // Кусок не прочитан: часы кампании не пишем совсем, иначе доля суток посчитается по неполным часам\n    if (last) break;\n    data.push(...part);\n  }\n  if (last) hours.push({ campaign_id: 'ts' + id, ok: false, error: last });\n  else hours.push({ campaign_id: 'ts' + id, ok: true, body: { data } });\n}\nreturn [{ json: { hours } }];"
+      },
+      "id": "ts-hours-read",
+      "name": "Почасовой расход",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        3980,
+        80
+      ],
+      "executeOnce": true
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT (SELECT count(*) FROM jsonb_array_elements($1::jsonb) h WHERE (h->>'ok')::boolean AND opt.load_ts_hours(h->>'campaign_id', h->'body') >= 0) AS hours_loaded, opt.rebuild_ts_msk_all() AS msk_days, (SELECT string_agg((h->>'campaign_id') || ': ' || (h->>'error'), '; ') FROM jsonb_array_elements($1::jsonb) h WHERE NOT (h->>'ok')::boolean) AS hours_errors",
+        "options": {
+          "queryReplacement": "={{ [JSON.stringify($json.hours)] }}"
+        }
+      },
+      "id": "ts-hours-save",
+      "name": "Записать часы и собрать сутки МСК",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.6,
+      "position": [
+        4200,
+        80
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "zaPostgres000001",
+          "name": "Optimizer DB"
         }
       }
     }
@@ -672,6 +709,28 @@
         [
           {
             "node": "Записать флаги креативов",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Записать флаги креативов": {
+      "main": [
+        [
+          {
+            "node": "Почасовой расход",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Почасовой расход": {
+      "main": [
+        [
+          {
+            "node": "Записать часы и собрать сутки МСК",
             "type": "main",
             "index": 0
           }

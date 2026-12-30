@@ -26,7 +26,7 @@ SELECT t.eq('перед истечением требует рефреш с ро
 SELECT t.eq('смена .env токена сбрасывает кэш', (SELECT needs_refresh||':'||refresh_token FROM opt.get_net_token('trafficstars', 'env-rt-new')), 'true:env-rt-new');
 
 -- ===== расход by-spot и карточка кампании
-SELECT t.eq('30 дней на первый сбор', (SELECT count(*) FROM opt.ts_days() WHERE campaign_id='ts1723313'), 30::bigint);
+SELECT t.eq('31 день на первый сбор: 30 суток МСК и сутки UTC перед ними', (SELECT count(*) FROM opt.ts_days() WHERE campaign_id='ts1723313'), 31::bigint);
 SELECT t.eq('загрузка by-spot массива', opt.load_ts_spend('ts1723313', current_date-1, '[{"spot_id":4844373,"impressions":24081,"clicks":2327,"amount":78.726406},{"spot_id":"","impressions":100,"amount":0.25}]'), 2);
 SELECT t.eq('итог дня в campaign_spend', (SELECT round(spend::numeric, 2)::text FROM opt.campaign_spend WHERE campaign_id='ts1723313' AND stat_date=current_date-1), '78.98');
 SELECT t.eq('пустой массив by-spot', opt.load_ts_spend('ts1723313', current_date, '[]'), 0);
@@ -34,4 +34,4 @@ SELECT opt.load_ts_campaign('ts1723313', '{"id":1723313,"active":true,"status":"
 SELECT t.eq('карточка обновила ставку и лимит', (SELECT net_cpm::text||'/'||day_limit::text FROM opt.campaign_cfg WHERE campaign_id='ts1723313'), '1.006/50');
 SELECT t.eq('zone_net заполнен из zone_spend', (SELECT enabled FROM opt.zone_net WHERE campaign_id='ts1723313' AND zone_id='4844373'), true);
 SELECT opt.mark_spend_loaded('ts1723313');
-SELECT t.eq('после загрузки 4 дня', (SELECT count(*) FROM opt.ts_days() WHERE campaign_id='ts1723313'), 4::bigint);
+SELECT t.eq('после загрузки 5 дней: 4 суток и сутки UTC перед ними', (SELECT count(*) FROM opt.ts_days() WHERE campaign_id='ts1723313'), 5::bigint);

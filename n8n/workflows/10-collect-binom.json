@@ -309,7 +309,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "parameters": {
-        "jsCode": "const days = $('Есть дни').all().map(i => i.json.day).filter(Boolean);\nconst cmap = new Map();\nfor (const pair of String($env.BINOM_CAMPAIGN_MAP || '').split(',').map(s => s.trim()).filter(Boolean)) {\n  const i = pair.indexOf(':');\n  if (i > 0) cmap.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());\n}\nlet bIds = [...cmap.keys()];\nif (!bIds.length) {\n  bIds = $input.all()\n    .map(i => i.json)\n    .filter(c => c && c.id !== 'totals' && !c.is_deleted && c.id != null)\n    .map(c => String(c.id));\n}\nconst out = [];\nfor (const day of days) {\n  for (const bId of bIds) {\n    const net = cmap.get(bId) || '';\n    // Kadam: группировка по token_1 (site_id), даже если для TrafficStars задан другой токен зоны\n    // Remoby: группировка по token_1 (TrafficUnitID)\n    const zoneToken = /^kd/i.test(net) ? ($env.KADAM_BINOM_ZONE_TOKEN || 'token_1')\n      : /^rm/i.test(net) ? ($env.REMOBY_BINOM_ZONE_TOKEN || 'token_1')\n      : ($env.BINOM_ZONE_TOKEN || 'token_1');\n    // Сутки отчёта трекера совпадают с сутками сети, иначе «вчера» у сети и у трекера — разные сутки.\n    // TrafficStars считает сутки по UTC (BINOM_TIMEZONE_TRAFFICSTARS), остальные сети — по BINOM_TIMEZONE.\n    const timezone = /^ts/i.test(net) ? ($env.BINOM_TIMEZONE_TRAFFICSTARS || 'UTC') : ($env.BINOM_TIMEZONE || 'Europe/Moscow');\n    out.push({ json: { day, binom_campaign_id: bId, net_campaign_id: net, zone_token: zoneToken, timezone } });\n  }\n}\nreturn out;"
+        "jsCode": "const days = $('Есть дни').all().map(i => i.json.day).filter(Boolean);\nconst cmap = new Map();\nfor (const pair of String($env.BINOM_CAMPAIGN_MAP || '').split(',').map(s => s.trim()).filter(Boolean)) {\n  const i = pair.indexOf(':');\n  if (i > 0) cmap.set(pair.slice(0, i).trim(), pair.slice(i + 1).trim());\n}\nlet bIds = [...cmap.keys()];\nif (!bIds.length) {\n  bIds = $input.all()\n    .map(i => i.json)\n    .filter(c => c && c.id !== 'totals' && !c.is_deleted && c.id != null)\n    .map(c => String(c.id));\n}\nconst out = [];\nfor (const day of days) {\n  for (const bId of bIds) {\n    const net = cmap.get(bId) || '';\n    // Kadam: группировка по token_1 (site_id), даже если для TrafficStars задан другой токен зоны\n    // Remoby: группировка по token_1 (TrafficUnitID)\n    const zoneToken = /^kd/i.test(net) ? ($env.KADAM_BINOM_ZONE_TOKEN || 'token_1')\n      : /^rm/i.test(net) ? ($env.REMOBY_BINOM_ZONE_TOKEN || 'token_1')\n      : ($env.BINOM_ZONE_TOKEN || 'token_1');\n    // Сутки отчёта трекера — московские (Europe/Moscow) для всех сетей: расход сетей тоже собирается по суткам МСК.\n    const timezone = 'Europe/Moscow';\n    out.push({ json: { day, binom_campaign_id: bId, net_campaign_id: net, zone_token: zoneToken, timezone } });\n  }\n}\nreturn out;"
       },
       "id": "zaBinom-pairs",
       "position": [
@@ -343,7 +343,7 @@
             },
             {
               "name": "timezone",
-              "value": "={{ $json.timezone || $env.BINOM_TIMEZONE || 'Europe/Moscow' }}"
+              "value": "Europe/Moscow"
             },
             {
               "name": "sortColumn",
@@ -627,7 +627,7 @@
       "parameters": {
         "width": 1500,
         "height": 180,
-        "content": "## Сбор Binom\nТолько чтение, /public/api/v1. Лиды: /conversions. Визиты по зонам: /report/campaign с группировкой по токену зоны.\nЗона лида: журнал конверсий её не отдаёт. Для лида без зоны берётся отчёт кампании за три секунды вокруг клика: зона присваивается, если в отчёте одна зона с лидом. Иначе зона остаётся пустой до следующего запуска.\nСутки отчёта совпадают с сутками сети: TrafficStars — UTC (BINOM_TIMEZONE_TRAFFICSTARS), остальные сети — BINOM_TIMEZONE."
+        "content": "## Сбор Binom\nТолько чтение, /public/api/v1. Лиды: /conversions. Визиты по зонам: /report/campaign с группировкой по токену зоны.\nЗона лида: журнал конверсий её не отдаёт. Для лида без зоны берётся отчёт кампании за три секунды вокруг клика: зона присваивается, если в отчёте одна зона с лидом. Иначе зона остаётся пустой до следующего запуска.\nСутки отчёта — московские (Europe/Moscow) для всех сетей."
       }
     }
   ],
